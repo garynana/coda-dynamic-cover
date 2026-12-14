@@ -24,6 +24,7 @@ jobs:
         run: |
           xcrun -sdk iphoneos clang -arch arm64 -shared -fobjc-arc \
             -miphoneos-version-min=16.0 \
+            -install_name @executable_path/CodaDynamicCover.dylib \
             -framework Foundation -framework UIKit -framework MediaPlayer -framework AVFoundation -framework CoreGraphics -framework CoreMedia \
             CodaDynamicCover.m -o CodaDynamicCover.dylib
           file CodaDynamicCover.dylib
