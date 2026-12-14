@@ -107,7 +107,6 @@ static NSString * _Nullable CodaGetActiveMusicU(void) {
         if (gCapturedMusicU.length > 0) return gCapturedMusicU;
     }
 
-    // 1. 读「文件」App 里的 music_u.txt 兜底文件
     NSArray<NSURL *> *docs = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask];
     NSURL *manualFile = [docs.firstObject URLByAppendingPathComponent:@"music_u.txt"];
     if ([[NSFileManager defaultManager] fileExistsAtPath:manualFile.path]) {
@@ -123,7 +122,6 @@ static NSString * _Nullable CodaGetActiveMusicU(void) {
         }
     }
 
-    // 2. 扫系统 Cookie
     for (NSHTTPCookie *cookie in [NSHTTPCookieStorage sharedHTTPCookieStorage].cookies) {
         if ([cookie.domain containsString:@"163.com"] && [cookie.name isEqualToString:@"MUSIC_U"] && cookie.value.length > 0) {
             CodaSaveMusicU(cookie.value, @"SharedCookie");
@@ -131,7 +129,6 @@ static NSString * _Nullable CodaGetActiveMusicU(void) {
         }
     }
 
-    // 3. 扫 UserDefaults
     CodaScanUserDefaultsForMusicU();
     @synchronized (gStateLock) {
         if (gCapturedMusicU.length > 0) return gCapturedMusicU;
@@ -410,8 +407,9 @@ static void FetchNeteaseDynamicCoverDirect(NSString *title, NSString *artist, NS
             return;
         }
 
-        CodaEapiPost(@"/api/song/dynamic/cover", @"/eapi/song/dynamic/cover", @{@"songId": songID}, ^(NSDictionary * _Nullable cJson) {
-            NSString *videoUrlStr = cJson[@"data"][@"videoPlayUrl"];
+        CodaEapiPost(@"/api/songplay/dynamic-cover", @"/eapi/songplay/dynamic-cover", @{@"songId": songID, @"id": songID}, ^(NSDictionary * _Nullable cJson) {
+            NSDictionary *dataDict = [cJson[@"data"] isKindOfClass:[NSDictionary class]] ? cJson[@"data"] : nil;
+            NSString *videoUrlStr = dataDict[@"videoPlayUrl"] ?: dataDict[@"videoUrl"] ?: dataDict[@"url"];
             CodaWriteLog([NSString stringWithFormat:@"动态封面接口返回 code=%@, url=%@", cJson[@"code"], videoUrlStr ?: @"空"]);
             if (![videoUrlStr isKindOfClass:[NSString class]] || videoUrlStr.length == 0) {
                 completion(nil, nil);
