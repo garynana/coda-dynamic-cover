@@ -56,7 +56,7 @@ static void WriteLog(NSString *msg) {
 static NSString *const kSavedMusicUKey = @"CodaDynamicCover_MUSIC_U";
 static NSString *gMusicU = nil;
 static NSString *gCurrentSongKey = nil;
-static NSMutableDictionary<NSString *, id> *gAnimatedArtworkCache = nil;
+static NSMutableDictionary<NSString *, id> *gAnimatedArtworkCache = nil; // 值可能是 MPMediaItemAnimatedArtwork 或 NSNull(无动态封面)
 static NSMutableSet<NSString *> *gInFlightSongs = nil;
 static NSDictionary *gLastRawNowPlayingInfo = nil;
 static __weak MPNowPlayingInfoCenter *gLastTargetCenter = nil;
@@ -381,7 +381,6 @@ static UIImage *Extract3x4PreviewImage(NSURL *videoURL, UIImage *fallbackArtwork
         }
     }
 
-    // 兜底：生成严格 3:4 (540x720) 预览图，确保绝不返回 0x0
     CGSize targetSize = CGSizeMake(540, 720);
     UIGraphicsBeginImageContextWithOptions(targetSize, YES, 1.0);
     if (fallbackArtwork && fallbackArtwork.size.width > 0 && fallbackArtwork.size.height > 0) {
@@ -440,6 +439,15 @@ static id BuildAnimatedArtwork(NSString *songID, NSURL *localVideoURL, UIImage *
     return nil;
 }
 
+static void MarkNoDynamicCover(NSString *songKey) {
+    @synchronized(gAnimatedArtworkCache) {
+        gAnimatedArtworkCache[songKey] = [NSNull null];
+    }
+    @synchronized(gInFlightSongs) {
+        [gInFlightSongs removeObject:songKey];
+    }
+}
+
 static void ProcessSongForDynamicCover(NSString *songKey, NSString *title, NSString *artist, UIImage *fallbackSquareImg) {
     EnsureGlobals();
     NSString *musicU = gMusicU;
@@ -452,14 +460,14 @@ static void ProcessSongForDynamicCover(NSString *songKey, NSString *title, NSStr
     NSString *animatedKey = PreferredAnimatedArtworkKey();
     if (!animatedKey) {
         WriteLog(@"中止: 当前系统不支持动态封面 Key");
-        @synchronized(gInFlightSongs) { [gInFlightSongs removeObject:songKey]; }
+        MarkNoDynamicCover(songKey);
         return;
     }
 
     NSString *songID = SearchSongID(title, artist, musicU);
     if (songID.length == 0) {
         WriteLog(@"中止: 未匹配到网易云 songID");
-        @synchronized(gInFlightSongs) { [gInFlightSongs removeObject:songKey]; }
+        MarkNoDynamicCover(songKey);
         return;
     }
     WriteLog([NSString stringWithFormat:@"匹配到 songID: %@", songID]);
@@ -473,7 +481,7 @@ static void ProcessSongForDynamicCover(NSString *songKey, NSString *title, NSStr
     } else {
         NSString *videoUrlStr = FetchDynamicCoverURL(songID, musicU);
         if (videoUrlStr.length == 0) {
-            @synchronized(gInFlightSongs) { [gInFlightSongs removeObject:songKey]; }
+            MarkNoDynamicCover(songKey);
             return;
         }
         if (!DownloadFileSync(videoUrlStr, rawURL)) {
@@ -523,14 +531,23 @@ static void hooked_setNowPlayingInfo(id self, SEL _cmd, NSDictionary *nowPlaying
         return;
     }
 
-    NSString *title = nowPlayingInfo[MPMediaItemPropertyTitle];
-    NSString *artist = nowPlayingInfo[MPMediaItemPropertyArtist];
-    if (![title isKindOfClass:[NSString class]] || title.length == 0) {
+    NSString *rawTitle = nowPlayingInfo[MPMediaItemPropertyTitle];
+    NSString *rawArtist = nowPlayingInfo[MPMediaItemPropertyArtist];
+    if (![rawTitle isKindOfClass:[NSString class]] || rawTitle.length == 0) {
         orig_setNowPlayingInfo(self, _cmd, nowPlayingInfo);
         return;
     }
 
-    NSString *songKey = [NSString stringWithFormat:@"%@|%@", title, [artist isKindOfClass:[NSString class]] ? artist : @""];
+    // 兼容 Coda 锁屏歌词模式：歌手栏为 "歌名 · 歌手"，标题栏为当前歌词
+    NSString *searchTitle = rawTitle;
+    NSString *searchArtist = [rawArtist isKindOfClass:[NSString class]] ? rawArtist : @"";
+    NSRange sepRange = [searchArtist rangeOfString:@" · "];
+    if (sepRange.location != NSNotFound) {
+        searchTitle = [[searchArtist substringToIndex:sepRange.location] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+        searchArtist = [[searchArtist substringFromIndex:NSMaxRange(sepRange)] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceCharacterSet]];
+    }
+
+    NSString *songKey = [NSString stringWithFormat:@"%@|%@", searchTitle, searchArtist];
     gLastRawNowPlayingInfo = [nowPlayingInfo copy];
     gLastTargetCenter = (MPNowPlayingInfoCenter *)self;
 
@@ -543,6 +560,12 @@ static void hooked_setNowPlayingInfo(id self, SEL _cmd, NSDictionary *nowPlaying
     id cachedAnim = nil;
     @synchronized(gAnimatedArtworkCache) {
         cachedAnim = gAnimatedArtworkCache[songKey];
+    }
+
+    if (cachedAnim == [NSNull null]) {
+        // 已知该歌曲无动态封面，直接透传，不重复查询
+        orig_setNowPlayingInfo(self, _cmd, nowPlayingInfo);
+        return;
     }
 
     NSString *animatedKey = PreferredAnimatedArtworkKey();
@@ -570,7 +593,7 @@ static void hooked_setNowPlayingInfo(id self, SEL _cmd, NSDictionary *nowPlaying
             fallbackSquareImg = [art imageWithSize:CGSizeMake(600, 600)];
         }
         dispatch_async(gWorkQueue, ^{
-            ProcessSongForDynamicCover(songKey, title, artist, fallbackSquareImg);
+            ProcessSongForDynamicCover(songKey, searchTitle, searchArtist, fallbackSquareImg);
         });
     }
 }
