@@ -439,7 +439,7 @@ static void FetchNeteaseDynamicCoverDirect(NSString *title, NSString *artist, NS
 
 static void AttachAnimatedArtworkIfNeeded(NSDictionary *originalInfo, NSString *trackKey) {
     if (@available(iOS 26.0, *)) {
-        NSSet<NSString *> *supportedKeys = [MPNowPlayingInfoCenter supportedAnimatedArtworkKeys];
+        NSArray<NSString *> *supportedKeys = [MPNowPlayingInfoCenter supportedAnimatedArtworkKeys];
         BOOL supports1x1 = [supportedKeys containsObject:MPNowPlayingInfoProperty1x1AnimatedArtwork];
         BOOL supports3x4 = [supportedKeys containsObject:MPNowPlayingInfoProperty3x4AnimatedArtwork];
         if (!supports1x1 && !supports3x4) {
