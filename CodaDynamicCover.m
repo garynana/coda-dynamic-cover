@@ -585,4 +585,6 @@ static void CodaDynamicCoverInit(void) {
 
     Method m5 = class_getInstanceMethod([NSURLSession class], @selector(dataTaskWithURL:completionHandler:));
     if (m5) gOriginalDataTaskWithURLHandler = method_setImplementation(m5, (IMP)SwizzledDataTaskWithURLHandler);
-}
+dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        CodaShowDebugToast(@"[Coda封面] 插件已加载");
+    });}
