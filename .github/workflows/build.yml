@@ -1,0 +1,35 @@
+name: Build CodaDynamicCover Dylib
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select latest Xcode
+        run: |
+          LATEST_XCODE=$(ls -d /Applications/Xcode*.app | sort -V | tail -n 1)
+          echo "Using Xcode: $LATEST_XCODE"
+          sudo xcode-select -s "$LATEST_XCODE/Contents/Developer"
+          xcrun --sdk iphoneos --show-sdk-version
+
+      - name: Compile CodaDynamicCover.dylib
+        run: |
+          xcrun -sdk iphoneos clang -arch arm64 -shared -fobjc-arc \
+            -miphoneos-version-min=16.0 \
+            -framework Foundation -framework UIKit -framework MediaPlayer -framework AVFoundation \
+            CodaDynamicCover.m -o CodaDynamicCover.dylib
+          file CodaDynamicCover.dylib
+
+      - name: Upload Dylib Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CodaDynamicCover-dylib
+          path: CodaDynamicCover.dylib
