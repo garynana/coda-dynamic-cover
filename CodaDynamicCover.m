@@ -12,8 +12,8 @@ static NSString * const kEapiKey = @"e82ckenh8dichen8";
 static IMP gOriginalSetNowPlayingInfo = NULL;
 static IMP gOriginalDataTaskWithRequest = NULL;
 static IMP gOriginalDataTaskWithRequestHandler = NULL;
-static IMP gOriginalDataTaskWithURL = NULL;
-static IMP gOriginalDataTaskWithURLHandler = NULL;
+static IMP gOriginalSetHeaderValue = NULL;
+static IMP gOriginalSetAllHeaders = NULL;
 
 static NSString *gCurrentTrackKey = nil;
 static NSString *gCapturedMusicU = nil;
@@ -23,7 +23,7 @@ static NSString *gCachedArtworkTrackKey = nil;
 static dispatch_queue_t gWorkQueue = nil;
 static NSObject *gStateLock = nil;
 
-#pragma mark - 0. 文件日志（可在「文件」App -> 我的 iPhone -> Coda 查看）
+#pragma mark - 0. 文件日志
 
 static void CodaWriteLog(NSString *msg) {
     @synchronized (gStateLock) {
@@ -44,29 +44,43 @@ static void CodaWriteLog(NSString *msg) {
     }
 }
 
-#pragma mark - 1. Cookie 自动捕获与持久化
+#pragma mark - 1. Cookie 自动捕获、扫描与兜底读取
 
-static void CodaSaveMusicU(NSString *value) {
-    if (value.length == 0) return;
+static void CodaSaveMusicU(NSString *value, NSString *source) {
+    if (value.length < 10) return;
     @synchronized (gStateLock) {
         if (![gCapturedMusicU isEqualToString:value]) {
             gCapturedMusicU = value;
             [[NSUserDefaults standardUserDefaults] setObject:value forKey:kDefaultsMusicUKey];
-            CodaWriteLog([NSString stringWithFormat:@"成功捕获 MUSIC_U (长度:%lu)", (unsigned long)value.length]);
+            CodaWriteLog([NSString stringWithFormat:@"成功获取 MUSIC_U (来源:%@, 长度:%lu)", source, (unsigned long)value.length]);
         }
     }
 }
 
-static void CodaExtractMusicUFromCookieString(NSString * _Nullable cookieHeader) {
-    if (cookieHeader.length == 0) return;
-    NSRange range = [cookieHeader rangeOfString:@"MUSIC_U="];
+static void CodaExtractMusicUFromText(NSString * _Nullable text, NSString *source) {
+    if (text.length == 0) return;
+    NSRange range = [text rangeOfString:@"MUSIC_U="];
     if (range.location == NSNotFound) return;
 
-    NSString *sub = [cookieHeader substringFromIndex:range.location + range.length];
-    NSRange semi = [sub rangeOfString:@";"];
-    NSString *value = (semi.location != NSNotFound) ? [sub substringToIndex:semi.location] : sub;
-    value = [value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    CodaSaveMusicU(value);
+    NSString *sub = [text substringFromIndex:range.location + range.length];
+    NSCharacterSet *stopSet = [NSCharacterSet characterSetWithCharactersInString:@";\"' \r\n\t,"];
+    NSRange stopRange = [sub rangeOfCharacterFromSet:stopSet];
+    NSString *value = (stopRange.location != NSNotFound) ? [sub substringToIndex:stopRange.location] : sub;
+    CodaSaveMusicU(value, source);
+}
+
+static void CodaScanUserDefaultsForMusicU(void) {
+    NSDictionary *dict = [[NSUserDefaults standardUserDefaults] dictionaryRepresentation];
+    for (NSString *key in dict) {
+        if ([key isEqualToString:kDefaultsMusicUKey]) continue;
+        id val = dict[key];
+        if ([val isKindOfClass:[NSString class]]) {
+            CodaExtractMusicUFromText((NSString *)val, @"UserDefaults");
+        } else if ([val isKindOfClass:[NSData class]]) {
+            NSString *str = [[NSString alloc] initWithData:(NSData *)val encoding:NSUTF8StringEncoding];
+            if (str) CodaExtractMusicUFromText(str, @"UserDefaultsData");
+        }
+    }
 }
 
 static void CodaInspectSessionAndURL(id _Nullable session, NSURL * _Nullable url, NSURLRequest * _Nullable request) {
@@ -75,14 +89,14 @@ static void CodaInspectSessionAndURL(id _Nullable session, NSURL * _Nullable url
 
     if (request) {
         NSString *cookieHeader = request.allHTTPHeaderFields[@"Cookie"] ?: request.allHTTPHeaderFields[@"cookie"];
-        CodaExtractMusicUFromCookieString(cookieHeader);
+        CodaExtractMusicUFromText(cookieHeader, @"RequestHeader");
     }
 
     if ([session isKindOfClass:[NSURLSession class]]) {
         NSHTTPCookieStorage *storage = ((NSURLSession *)session).configuration.HTTPCookieStorage;
         for (NSHTTPCookie *cookie in storage.cookies) {
             if ([cookie.domain containsString:@"163.com"] && [cookie.name isEqualToString:@"MUSIC_U"]) {
-                CodaSaveMusicU(cookie.value);
+                CodaSaveMusicU(cookie.value, @"SessionStorage");
             }
         }
     }
@@ -93,11 +107,34 @@ static NSString * _Nullable CodaGetActiveMusicU(void) {
         if (gCapturedMusicU.length > 0) return gCapturedMusicU;
     }
 
+    // 1. 读「文件」App 里的 music_u.txt 兜底文件
+    NSArray<NSURL *> *docs = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask];
+    NSURL *manualFile = [docs.firstObject URLByAppendingPathComponent:@"music_u.txt"];
+    if ([[NSFileManager defaultManager] fileExistsAtPath:manualFile.path]) {
+        NSString *content = [NSString stringWithContentsOfURL:manualFile encoding:NSUTF8StringEncoding error:nil];
+        content = [content stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([content containsString:@"MUSIC_U="]) {
+            CodaExtractMusicUFromText(content, @"music_u.txt");
+        } else if (content.length > 10) {
+            CodaSaveMusicU(content, @"music_u.txt");
+        }
+        @synchronized (gStateLock) {
+            if (gCapturedMusicU.length > 0) return gCapturedMusicU;
+        }
+    }
+
+    // 2. 扫系统 Cookie
     for (NSHTTPCookie *cookie in [NSHTTPCookieStorage sharedHTTPCookieStorage].cookies) {
         if ([cookie.domain containsString:@"163.com"] && [cookie.name isEqualToString:@"MUSIC_U"] && cookie.value.length > 0) {
-            CodaSaveMusicU(cookie.value);
+            CodaSaveMusicU(cookie.value, @"SharedCookie");
             return cookie.value;
         }
+    }
+
+    // 3. 扫 UserDefaults
+    CodaScanUserDefaultsForMusicU();
+    @synchronized (gStateLock) {
+        if (gCapturedMusicU.length > 0) return gCapturedMusicU;
     }
 
     NSString *saved = [[NSUserDefaults standardUserDefaults] stringForKey:kDefaultsMusicUKey];
@@ -230,29 +267,23 @@ static UIImage * _Nullable CodaCropImageToAspect(UIImage * _Nullable image, CGFl
     }];
 }
 
-static void CodaPrepareCompliantVideo(NSString *songID, NSURL *rawURL, BOOL prefer3x4,
+static void CodaPrepareCompliantVideo(NSString *songID, NSURL *rawURL, BOOL supports1x1, BOOL supports3x4,
                                       void (^completion)(NSURL * _Nullable finalURL, BOOL is3x4)) {
-    NSURL *targetCached = CodaLocalCroppedVideoURLForSongID(songID, prefer3x4);
-    if ([[NSFileManager defaultManager] fileExistsAtPath:targetCached.path]) {
-        completion(targetCached, prefer3x4);
-        return;
-    }
-
     AVURLAsset *asset = [AVURLAsset URLAssetWithURL:rawURL options:nil];
     [asset loadTracksWithMediaType:AVMediaTypeVideo completionHandler:^(NSArray<AVAssetTrack *> * _Nullable tracks, NSError * _Nullable error) {
         AVAssetTrack *track = tracks.firstObject;
-        if (!track || error) { completion(rawURL, NO); return; }
+        if (!track || error) { completion(rawURL, supports3x4); return; }
 
         CGRect transformedRect = CGRectApplyAffineTransform(CGRectMake(0, 0, track.naturalSize.width, track.naturalSize.height), track.preferredTransform);
         CGFloat dispW = fabs(transformedRect.size.width);
         CGFloat dispH = fabs(transformedRect.size.height);
-        if (dispW <= 0 || dispH <= 0) { completion(rawURL, NO); return; }
+        if (dispW <= 0 || dispH <= 0) { completion(rawURL, supports3x4); return; }
 
         CGFloat srcAspect = dispW / dispH;
-        BOOL use3x4 = (srcAspect < 0.88 && prefer3x4);
+        BOOL use3x4 = supports3x4 && (!supports1x1 || srcAspect < 0.88);
         CGFloat targetAspect = use3x4 ? 0.75 : 1.0;
 
-        CodaWriteLog([NSString stringWithFormat:@"原视频尺寸 %.0fx%.0f, 目标 %@", dispW, dispH, use3x4 ? @"3:4" : @"1:1"]);
+        CodaWriteLog([NSString stringWithFormat:@"原视频 %.0fx%.0f, 目标 %@", dispW, dispH, use3x4 ? @"3:4" : @"1:1"]);
 
         if (fabs(srcAspect - targetAspect) < 0.025) {
             completion(rawURL, use3x4);
@@ -417,7 +448,6 @@ static void AttachAnimatedArtworkIfNeeded(NSDictionary *originalInfo, NSString *
         NSArray<NSString *> *supportedKeys = [MPNowPlayingInfoCenter supportedAnimatedArtworkKeys];
         BOOL supports1x1 = [supportedKeys containsObject:MPNowPlayingInfoProperty1x1AnimatedArtwork];
         BOOL supports3x4 = [supportedKeys containsObject:MPNowPlayingInfoProperty3x4AnimatedArtwork];
-        CodaWriteLog([NSString stringWithFormat:@"系统支持 Keys: %@ (1x1=%d, 3x4=%d)", supportedKeys, supports1x1, supports3x4]);
         if (!supports1x1 && !supports3x4) return;
 
         NSString *title = originalInfo[MPMediaItemPropertyTitle];
@@ -430,7 +460,7 @@ static void AttachAnimatedArtworkIfNeeded(NSDictionary *originalInfo, NSString *
             FetchNeteaseDynamicCoverDirect(title, artist, durationSec, ^(NSString * _Nullable songID, NSURL * _Nullable rawVideoURL) {
                 if (!songID || !rawVideoURL) return;
 
-                CodaPrepareCompliantVideo(songID, rawVideoURL, supports3x4, ^(NSURL * _Nullable finalVideoURL, BOOL is3x4) {
+                CodaPrepareCompliantVideo(songID, rawVideoURL, supports1x1, supports3x4, ^(NSURL * _Nullable finalVideoURL, BOOL is3x4) {
                     if (!finalVideoURL) return;
 
                     @synchronized (gStateLock) {
@@ -475,8 +505,6 @@ static void AttachAnimatedArtworkIfNeeded(NSDictionary *originalInfo, NSString *
                 });
             });
         });
-    } else {
-        CodaWriteLog(@"当前系统低于 iOS 26.0");
     }
 }
 
@@ -530,14 +558,17 @@ static NSURLSessionDataTask *SwizzledDataTaskWithRequestHandler(id self, SEL _cm
     return ((NSURLSessionDataTask * (*)(id, SEL, id, id))gOriginalDataTaskWithRequestHandler)(self, _cmd, request, handler);
 }
 
-static NSURLSessionDataTask *SwizzledDataTaskWithURL(id self, SEL _cmd, NSURL *url) {
-    CodaInspectSessionAndURL(self, url, nil);
-    return ((NSURLSessionDataTask * (*)(id, SEL, id))gOriginalDataTaskWithURL)(self, _cmd, url);
+static void SwizzledSetHeaderValue(id self, SEL _cmd, NSString *value, NSString *field) {
+    if ([field.lowercaseString isEqualToString:@"cookie"]) {
+        CodaExtractMusicUFromText(value, @"MutableReqSetValue");
+    }
+    ((void (*)(id, SEL, id, id))gOriginalSetHeaderValue)(self, _cmd, value, field);
 }
 
-static NSURLSessionDataTask *SwizzledDataTaskWithURLHandler(id self, SEL _cmd, NSURL *url, id handler) {
-    CodaInspectSessionAndURL(self, url, nil);
-    return ((NSURLSessionDataTask * (*)(id, SEL, id, id))gOriginalDataTaskWithURLHandler)(self, _cmd, url, handler);
+static void SwizzledSetAllHeaders(id self, SEL _cmd, NSDictionary<NSString *, NSString *> *headers) {
+    NSString *cookie = headers[@"Cookie"] ?: headers[@"cookie"];
+    if (cookie) CodaExtractMusicUFromText(cookie, @"MutableReqAllHeaders");
+    ((void (*)(id, SEL, id))gOriginalSetAllHeaders)(self, _cmd, headers);
 }
 
 __attribute__((constructor))
@@ -555,9 +586,9 @@ static void CodaDynamicCoverInit(void) {
     Method m3 = class_getInstanceMethod([NSURLSession class], @selector(dataTaskWithRequest:completionHandler:));
     if (m3) gOriginalDataTaskWithRequestHandler = method_setImplementation(m3, (IMP)SwizzledDataTaskWithRequestHandler);
 
-    Method m4 = class_getInstanceMethod([NSURLSession class], @selector(dataTaskWithURL:));
-    if (m4) gOriginalDataTaskWithURL = method_setImplementation(m4, (IMP)SwizzledDataTaskWithURL);
+    Method m4 = class_getInstanceMethod([NSMutableURLRequest class], @selector(setValue:forHTTPHeaderField:));
+    if (m4) gOriginalSetHeaderValue = method_setImplementation(m4, (IMP)SwizzledSetHeaderValue);
 
-    Method m5 = class_getInstanceMethod([NSURLSession class], @selector(dataTaskWithURL:completionHandler:));
-    if (m5) gOriginalDataTaskWithURLHandler = method_setImplementation(m5, (IMP)SwizzledDataTaskWithURLHandler);
+    Method m5 = class_getInstanceMethod([NSMutableURLRequest class], @selector(setAllHTTPHeaderFields:));
+    if (m5) gOriginalSetAllHeaders = method_setImplementation(m5, (IMP)SwizzledSetAllHeaders);
 }
