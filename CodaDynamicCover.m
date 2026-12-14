@@ -280,8 +280,6 @@ static void CodaPrepareCompliantVideo(NSString *songID, NSURL *rawURL, BOOL supp
         BOOL use3x4 = supports3x4 && (!supports1x1 || srcAspect < 0.88);
         CGFloat targetAspect = use3x4 ? 0.75 : 1.0;
 
-        CodaWriteLog([NSString stringWithFormat:@"原视频 %.0fx%.0f, 目标 %@", dispW, dispH, use3x4 ? @"3:4" : @"1:1"]);
-
         if (fabs(srcAspect - targetAspect) < 0.025) {
             completion(rawURL, use3x4);
             return;
@@ -327,10 +325,8 @@ static void CodaPrepareCompliantVideo(NSString *songID, NSURL *rawURL, BOOL supp
 
         [exporter exportAsynchronouslyWithCompletionHandler:^{
             if (exporter.status == AVAssetExportSessionStatusCompleted) {
-                CodaWriteLog(@"视频裁切导出成功");
                 completion(croppedURL, use3x4);
             } else {
-                CodaWriteLog([NSString stringWithFormat:@"视频裁切失败: %@", exporter.error.localizedDescription]);
                 completion(rawURL, use3x4);
             }
         }];
@@ -390,19 +386,13 @@ static void FetchNeteaseDynamicCoverDirect(NSString *title, NSString *artist, NS
 
     CodaEapiPost(@"/api/cloudsearch/pc", @"/eapi/cloudsearch/pc", searchPayload, ^(NSDictionary * _Nullable json) {
         NSArray *songs = json[@"result"][@"songs"];
-        if (![songs isKindOfClass:[NSArray class]]) {
-            CodaWriteLog([NSString stringWithFormat:@"搜索无结果, 返回: %@", json]);
-            completion(nil, nil);
-            return;
-        }
+        if (![songs isKindOfClass:[NSArray class]]) { completion(nil, nil); return; }
 
         NSString *songID = CodaPickBestSongID(songs, title, durationSec);
-        CodaWriteLog([NSString stringWithFormat:@"匹配到 songID: %@", songID]);
         if (!songID) { completion(nil, nil); return; }
 
         NSURL *rawCached = CodaLocalRawVideoURLForSongID(songID);
         if ([[NSFileManager defaultManager] fileExistsAtPath:rawCached.path]) {
-            CodaWriteLog(@"命中本地视频缓存");
             completion(songID, rawCached);
             return;
         }
@@ -410,7 +400,6 @@ static void FetchNeteaseDynamicCoverDirect(NSString *title, NSString *artist, NS
         CodaEapiPost(@"/api/songplay/dynamic-cover", @"/eapi/songplay/dynamic-cover", @{@"songId": songID, @"id": songID}, ^(NSDictionary * _Nullable cJson) {
             NSDictionary *dataDict = [cJson[@"data"] isKindOfClass:[NSDictionary class]] ? cJson[@"data"] : nil;
             NSString *videoUrlStr = dataDict[@"videoPlayUrl"] ?: dataDict[@"videoUrl"] ?: dataDict[@"url"];
-            CodaWriteLog([NSString stringWithFormat:@"动态封面接口返回 code=%@, url=%@", cJson[@"code"], videoUrlStr ?: @"空"]);
             if (![videoUrlStr isKindOfClass:[NSString class]] || videoUrlStr.length == 0) {
                 completion(nil, nil);
                 return;
@@ -424,24 +413,19 @@ static void FetchNeteaseDynamicCoverDirect(NSString *title, NSString *artist, NS
             if (!remoteVideoURL) { completion(nil, nil); return; }
 
             [[[NSURLSession sharedSession] downloadTaskWithURL:remoteVideoURL completionHandler:^(NSURL *location, NSURLResponse *dRes, NSError *dErr) {
-                if (dErr || !location) {
-                    CodaWriteLog([NSString stringWithFormat:@"视频下载失败: %@", dErr.localizedDescription]);
-                    completion(nil, nil);
-                    return;
-                }
+                if (dErr || !location) { completion(nil, nil); return; }
                 [[NSFileManager defaultManager] removeItemAtURL:rawCached error:nil];
                 NSError *moveErr = nil;
                 [[NSFileManager defaultManager] moveItemAtURL:location toURL:rawCached error:&moveErr];
-                CodaWriteLog(moveErr ? @"保存视频失败" : @"视频下载并保存成功");
                 completion(moveErr ? nil : songID, moveErr ? nil : rawCached);
             }] resume];
         });
     });
 }
 
-#pragma mark - 5. 构造 iOS 26+ 动态封面并回写
+#pragma mark - 5. 构造 iOS 26+ 动态封面并回写到原 center 实例
 
-static void AttachAnimatedArtworkIfNeeded(NSDictionary *originalInfo, NSString *trackKey) {
+static void AttachAnimatedArtworkIfNeeded(MPNowPlayingInfoCenter *targetCenter, NSDictionary *originalInfo, NSString *trackKey) {
     if (@available(iOS 26.0, *)) {
         NSArray<NSString *> *supportedKeys = [MPNowPlayingInfoCenter supportedAnimatedArtworkKeys];
         BOOL supports1x1 = [supportedKeys containsObject:MPNowPlayingInfoProperty1x1AnimatedArtwork];
@@ -453,6 +437,10 @@ static void AttachAnimatedArtworkIfNeeded(NSDictionary *originalInfo, NSString *
         NSTimeInterval durationSec = [originalInfo[MPMediaItemPropertyPlaybackDuration] doubleValue];
         MPMediaItemArtwork *staticArtwork = originalInfo[MPMediaItemPropertyArtwork];
         if (title.length == 0) return;
+
+        // 预先在当前调用线程取出高清静态图，防止异步线程返回 nil
+        UIImage *preRenderedStatic = staticArtwork ? [staticArtwork imageWithSize:CGSizeMake(800, 800)] : nil;
+        __weak MPNowPlayingInfoCenter *weakCenter = targetCenter;
 
         dispatch_async(gWorkQueue, ^{
             FetchNeteaseDynamicCoverDirect(title, artist, durationSec, ^(NSString * _Nullable songID, NSURL * _Nullable rawVideoURL) {
@@ -467,18 +455,20 @@ static void AttachAnimatedArtworkIfNeeded(NSDictionary *originalInfo, NSString *
 
                     NSString *targetKey = is3x4 ? MPNowPlayingInfoProperty3x4AnimatedArtwork : MPNowPlayingInfoProperty1x1AnimatedArtwork;
                     CGFloat targetAspect = is3x4 ? 0.75 : 1.0;
-
-                    UIImage *rawPreview = staticArtwork ? [staticArtwork imageWithSize:CGSizeMake(800, 800)] : nil;
-                    UIImage *croppedPreview = CodaCropImageToAspect(rawPreview, targetAspect);
+                    UIImage *croppedPreview = CodaCropImageToAspect(preRenderedStatic, targetAspect);
 
                     MPMediaItemAnimatedArtwork *animatedArtwork = [[MPMediaItemAnimatedArtwork alloc]
                         initWithArtworkID:[NSString stringWithFormat:@"ncm_%@_%@", songID, is3x4 ? @"3x4" : @"1x1"]
                         previewImageRequestHandler:^(CGSize size, void (^completion)(UIImage * _Nullable image)) {
-                            UIImage *base = staticArtwork ? [staticArtwork imageWithSize:size] : croppedPreview;
-                            completion(CodaCropImageToAspect(base, targetAspect));
+                            UIImage *base = preRenderedStatic ?: (staticArtwork ? [staticArtwork imageWithSize:size] : nil);
+                            UIImage *resultImg = CodaCropImageToAspect(base, targetAspect) ?: croppedPreview;
+                            CodaWriteLog([NSString stringWithFormat:@"系统请求预览图 size=%.0fx%.0f, 返回=%.0fx%.0f", size.width, size.height, resultImg.size.width, resultImg.size.height]);
+                            completion(resultImg);
                         }
                         videoAssetFileURLRequestHandler:^(CGSize size, void (^completion)(NSURL * _Nullable url)) {
-                            completion(finalVideoURL);
+                            BOOL exists = [[NSFileManager defaultManager] fileExistsAtPath:finalVideoURL.path];
+                            CodaWriteLog([NSString stringWithFormat:@"系统请求视频文件 exists=%d, path=%@", exists, finalVideoURL.lastPathComponent]);
+                            completion(exists ? finalVideoURL : nil);
                         }];
 
                     @synchronized (gStateLock) {
@@ -489,16 +479,17 @@ static void AttachAnimatedArtworkIfNeeded(NSDictionary *originalInfo, NSString *
                     }
 
                     dispatch_async(dispatch_get_main_queue(), ^{
-                        MPNowPlayingInfoCenter *center = [MPNowPlayingInfoCenter defaultCenter];
-                        NSMutableDictionary *updatedInfo = [center.nowPlayingInfo mutableCopy] ?: [originalInfo mutableCopy];
+                        MPNowPlayingInfoCenter *strongCenter = weakCenter ?: [MPNowPlayingInfoCenter defaultCenter];
+                        BOOL isDefault = (strongCenter == [MPNowPlayingInfoCenter defaultCenter]);
+                        NSMutableDictionary *updatedInfo = [strongCenter.nowPlayingInfo mutableCopy] ?: [originalInfo mutableCopy];
                         NSString *latestTitle = updatedInfo[MPMediaItemPropertyTitle];
                         NSString *latestArtist = updatedInfo[MPMediaItemPropertyArtist] ?: @"";
                         NSString *latestKey = [NSString stringWithFormat:@"%@|%@", latestTitle ?: @"", latestArtist];
                         if (![latestKey isEqualToString:trackKey]) return;
 
                         updatedInfo[targetKey] = animatedArtwork;
-                        center.nowPlayingInfo = updatedInfo;
-                        CodaWriteLog([NSString stringWithFormat:@"已注入锁屏动态封面: %@", targetKey]);
+                        strongCenter.nowPlayingInfo = updatedInfo;
+                        CodaWriteLog([NSString stringWithFormat:@"已注入锁屏动态封面 (isDefault=%d): %@", isDefault, targetKey]);
                     });
                 });
             });
@@ -542,7 +533,7 @@ static void SwizzledSetNowPlayingInfo(id self, SEL _cmd, NSDictionary<NSString *
     ((void (*)(id, SEL, id))gOriginalSetNowPlayingInfo)(self, _cmd, mutableInfo);
 
     if (shouldFetch) {
-        AttachAnimatedArtworkIfNeeded(nowPlayingInfo, trackKey);
+        AttachAnimatedArtworkIfNeeded((MPNowPlayingInfoCenter *)self, nowPlayingInfo, trackKey);
     }
 }
 
