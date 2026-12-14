@@ -6,9 +6,6 @@
 #import <CommonCrypto/CommonDigest.h>
 #import <objc/runtime.h>
 
-// 设为 1 开启屏幕顶部调试提示，确认正常后可改为 0 关闭
-#define CODA_SHOW_DEBUG_TOAST 1
-
 static NSString * const kDefaultsMusicUKey = @"CodaDynamicCover_MUSIC_U";
 static NSString * const kEapiKey = @"e82ckenh8dichen8";
 
@@ -26,52 +23,25 @@ static NSString *gCachedArtworkTrackKey = nil;
 static dispatch_queue_t gWorkQueue = nil;
 static NSObject *gStateLock = nil;
 
-#pragma mark - 0. 屏幕顶部诊断提示
+#pragma mark - 0. 文件日志（可在「文件」App -> 我的 iPhone -> Coda 查看）
 
-static void CodaShowDebugToast(NSString *message) {
-#if CODA_SHOW_DEBUG_TOAST
-    dispatch_async(dispatch_get_main_queue(), ^{
-        UIWindow *keyWindow = nil;
-        for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
-            if (scene.activationState == UISceneActivationStateForegroundActive && [scene isKindOfClass:[UIWindowScene class]]) {
-                UIWindowScene *ws = (UIWindowScene *)scene;
-                for (UIWindow *w in ws.windows) {
-                    if (w.isKeyWindow) { keyWindow = w; break; }
-                }
-                if (!keyWindow) keyWindow = ws.windows.firstObject;
-                if (keyWindow) break;
-            }
+static void CodaWriteLog(NSString *msg) {
+    @synchronized (gStateLock) {
+        NSArray<NSURL *> *docs = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask];
+        NSURL *logURL = [docs.firstObject URLByAppendingPathComponent:@"CodaCoverLog.txt"];
+        NSDateFormatter *df = [[NSDateFormatter alloc] init];
+        df.dateFormat = @"HH:mm:ss";
+        NSString *line = [NSString stringWithFormat:@"[%@] %@\n", [df stringFromDate:[NSDate date]], msg];
+        NSData *data = [line dataUsingEncoding:NSUTF8StringEncoding];
+        if ([[NSFileManager defaultManager] fileExistsAtPath:logURL.path]) {
+            NSFileHandle *fh = [NSFileHandle fileHandleForWritingToURL:logURL error:nil];
+            [fh seekToEndOfFile];
+            [fh writeData:data];
+            [fh closeFile];
+        } else {
+            [data writeToURL:logURL atomically:YES];
         }
-        if (!keyWindow) return;
-
-        UILabel *label = [[UILabel alloc] init];
-        label.text = [NSString stringWithFormat:@" %@ ", message];
-        label.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-        label.textColor = [UIColor whiteColor];
-        label.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.78];
-        label.layer.cornerRadius = 14;
-        label.layer.masksToBounds = YES;
-        label.textAlignment = NSTextAlignmentCenter;
-        label.numberOfLines = 2;
-
-        CGFloat maxW = keyWindow.bounds.size.width - 48;
-        CGSize fit = [label sizeThatFits:CGSizeMake(maxW, 60)];
-        CGFloat w = MIN(maxW, fit.width + 20);
-        CGFloat h = MAX(28, fit.height + 10);
-        CGFloat topInset = keyWindow.safeAreaInsets.top;
-        label.frame = CGRectMake((keyWindow.bounds.size.width - w) * 0.5, topInset + 8, w, h);
-        label.alpha = 0;
-
-        [keyWindow addSubview:label];
-        [UIView animateWithDuration:0.2 animations:^{ label.alpha = 1; } completion:^(BOOL finished) {
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [UIView animateWithDuration:0.25 animations:^{ label.alpha = 0; } completion:^(BOOL fin) {
-                    [label removeFromSuperview];
-                }];
-            });
-        }];
-    });
-#endif
+    }
 }
 
 #pragma mark - 1. Cookie 自动捕获与持久化
@@ -82,6 +52,7 @@ static void CodaSaveMusicU(NSString *value) {
         if (![gCapturedMusicU isEqualToString:value]) {
             gCapturedMusicU = value;
             [[NSUserDefaults standardUserDefaults] setObject:value forKey:kDefaultsMusicUKey];
+            CodaWriteLog([NSString stringWithFormat:@"成功捕获 MUSIC_U (长度:%lu)", (unsigned long)value.length]);
         }
     }
 }
@@ -206,7 +177,11 @@ static void CodaEapiPost(NSString *apiPath, NSString *eapiUrlPath, NSDictionary 
     [req setValue:cookie forHTTPHeaderField:@"Cookie"];
 
     [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *res, NSError *err) {
-        if (err || !data) { completion(nil); return; }
+        if (err || !data) {
+            CodaWriteLog([NSString stringWithFormat:@"请求 %@ 失败: %@", eapiUrlPath, err.localizedDescription]);
+            completion(nil);
+            return;
+        }
         NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
         if (!json) {
             NSData *decrypted = CodaAES128ECB(data, kCCDecrypt);
@@ -277,13 +252,13 @@ static void CodaPrepareCompliantVideo(NSString *songID, NSURL *rawURL, BOOL pref
         BOOL use3x4 = (srcAspect < 0.88 && prefer3x4);
         CGFloat targetAspect = use3x4 ? 0.75 : 1.0;
 
-        // 比例已经符合要求，无需重编码
+        CodaWriteLog([NSString stringWithFormat:@"原视频尺寸 %.0fx%.0f, 目标 %@", dispW, dispH, use3x4 ? @"3:4" : @"1:1"]);
+
         if (fabs(srcAspect - targetAspect) < 0.025) {
             completion(rawURL, use3x4);
             return;
         }
 
-        // 需要裁切为标准 3:4 或 1:1
         NSURL *croppedURL = CodaLocalCroppedVideoURLForSongID(songID, use3x4);
         if ([[NSFileManager defaultManager] fileExistsAtPath:croppedURL.path]) {
             completion(croppedURL, use3x4);
@@ -324,8 +299,10 @@ static void CodaPrepareCompliantVideo(NSString *songID, NSURL *rawURL, BOOL pref
 
         [exporter exportAsynchronouslyWithCompletionHandler:^{
             if (exporter.status == AVAssetExportSessionStatusCompleted) {
+                CodaWriteLog(@"视频裁切导出成功");
                 completion(croppedURL, use3x4);
             } else {
+                CodaWriteLog([NSString stringWithFormat:@"视频裁切失败: %@", exporter.error.localizedDescription]);
                 completion(rawURL, use3x4);
             }
         }];
@@ -375,7 +352,7 @@ static NSString * _Nullable CodaPickBestSongID(NSArray<NSDictionary *> *songs, N
 static void FetchNeteaseDynamicCoverDirect(NSString *title, NSString *artist, NSTimeInterval durationSec,
                                            void (^completion)(NSString * _Nullable songID, NSURL * _Nullable localVideoURL)) {
     if (CodaGetActiveMusicU().length == 0) {
-        CodaShowDebugToast(@"[Coda封面] 尚未抓到网易云MUSIC_U，请先点播一首网易云歌曲");
+        CodaWriteLog(@"中止: 未找到 MUSIC_U");
         completion(nil, nil);
         return;
     }
@@ -386,33 +363,30 @@ static void FetchNeteaseDynamicCoverDirect(NSString *title, NSString *artist, NS
     CodaEapiPost(@"/api/cloudsearch/pc", @"/eapi/cloudsearch/pc", searchPayload, ^(NSDictionary * _Nullable json) {
         NSArray *songs = json[@"result"][@"songs"];
         if (![songs isKindOfClass:[NSArray class]]) {
-            CodaShowDebugToast(@"[Coda封面] 网易云搜索失败");
+            CodaWriteLog([NSString stringWithFormat:@"搜索无结果, 返回: %@", json]);
             completion(nil, nil);
             return;
         }
 
         NSString *songID = CodaPickBestSongID(songs, title, durationSec);
-        if (!songID) {
-            CodaShowDebugToast(@"[Coda封面] 未匹配到曲目");
-            completion(nil, nil);
-            return;
-        }
+        CodaWriteLog([NSString stringWithFormat:@"匹配到 songID: %@", songID]);
+        if (!songID) { completion(nil, nil); return; }
 
         NSURL *rawCached = CodaLocalRawVideoURLForSongID(songID);
         if ([[NSFileManager defaultManager] fileExistsAtPath:rawCached.path]) {
+            CodaWriteLog(@"命中本地视频缓存");
             completion(songID, rawCached);
             return;
         }
 
         CodaEapiPost(@"/api/song/dynamic/cover", @"/eapi/song/dynamic/cover", @{@"songId": songID}, ^(NSDictionary * _Nullable cJson) {
             NSString *videoUrlStr = cJson[@"data"][@"videoPlayUrl"];
+            CodaWriteLog([NSString stringWithFormat:@"动态封面接口返回 code=%@, url=%@", cJson[@"code"], videoUrlStr ?: @"空"]);
             if (![videoUrlStr isKindOfClass:[NSString class]] || videoUrlStr.length == 0) {
-                CodaShowDebugToast(@"[Coda封面] 该歌曲无动态封面");
                 completion(nil, nil);
                 return;
             }
 
-            // 关键修复：将 http:// 自动升级为 https://，避免被 iOS ATS 拦截
             if ([videoUrlStr hasPrefix:@"http://"]) {
                 videoUrlStr = [@"https://" stringByAppendingString:[videoUrlStr substringFromIndex:7]];
             }
@@ -422,13 +396,14 @@ static void FetchNeteaseDynamicCoverDirect(NSString *title, NSString *artist, NS
 
             [[[NSURLSession sharedSession] downloadTaskWithURL:remoteVideoURL completionHandler:^(NSURL *location, NSURLResponse *dRes, NSError *dErr) {
                 if (dErr || !location) {
-                    CodaShowDebugToast([NSString stringWithFormat:@"[Coda封面] 视频下载失败(%ld)", (long)dErr.code]);
+                    CodaWriteLog([NSString stringWithFormat:@"视频下载失败: %@", dErr.localizedDescription]);
                     completion(nil, nil);
                     return;
                 }
                 [[NSFileManager defaultManager] removeItemAtURL:rawCached error:nil];
                 NSError *moveErr = nil;
                 [[NSFileManager defaultManager] moveItemAtURL:location toURL:rawCached error:&moveErr];
+                CodaWriteLog(moveErr ? @"保存视频失败" : @"视频下载并保存成功");
                 completion(moveErr ? nil : songID, moveErr ? nil : rawCached);
             }] resume];
         });
@@ -442,10 +417,8 @@ static void AttachAnimatedArtworkIfNeeded(NSDictionary *originalInfo, NSString *
         NSArray<NSString *> *supportedKeys = [MPNowPlayingInfoCenter supportedAnimatedArtworkKeys];
         BOOL supports1x1 = [supportedKeys containsObject:MPNowPlayingInfoProperty1x1AnimatedArtwork];
         BOOL supports3x4 = [supportedKeys containsObject:MPNowPlayingInfoProperty3x4AnimatedArtwork];
-        if (!supports1x1 && !supports3x4) {
-            CodaShowDebugToast(@"[Coda封面] 当前设备未开放锁屏动效Key");
-            return;
-        }
+        CodaWriteLog([NSString stringWithFormat:@"系统支持 Keys: %@ (1x1=%d, 3x4=%d)", supportedKeys, supports1x1, supports3x4]);
+        if (!supports1x1 && !supports3x4) return;
 
         NSString *title = originalInfo[MPMediaItemPropertyTitle];
         NSString *artist = originalInfo[MPMediaItemPropertyArtist] ?: @"";
@@ -497,13 +470,13 @@ static void AttachAnimatedArtworkIfNeeded(NSDictionary *originalInfo, NSString *
 
                         updatedInfo[targetKey] = animatedArtwork;
                         center.nowPlayingInfo = updatedInfo;
-                        CodaShowDebugToast(is3x4 ? @"[Coda封面] 已注入3:4锁屏动态封面" : @"[Coda封面] 已注入1:1锁屏动态封面");
+                        CodaWriteLog([NSString stringWithFormat:@"已注入锁屏动态封面: %@", targetKey]);
                     });
                 });
             });
         });
     } else {
-        CodaShowDebugToast(@"[Coda封面] 需要iOS 26+系统才能显示锁屏动态封面");
+        CodaWriteLog(@"当前系统低于 iOS 26.0");
     }
 }
 
@@ -533,6 +506,7 @@ static void SwizzledSetNowPlayingInfo(id self, SEL _cmd, NSDictionary<NSString *
                 gCachedArtworkKeyName = nil;
                 gCachedArtworkTrackKey = nil;
                 shouldFetch = (title.length > 0);
+                if (shouldFetch) CodaWriteLog([NSString stringWithFormat:@"检测到切歌: %@", trackKey]);
             } else if (!alreadyHasAnimated && gCachedAnimatedArtwork && gCachedArtworkKeyName && [gCachedArtworkTrackKey isEqualToString:trackKey]) {
                 mutableInfo[gCachedArtworkKeyName] = gCachedAnimatedArtwork;
             }
@@ -570,6 +544,7 @@ __attribute__((constructor))
 static void CodaDynamicCoverInit(void) {
     gWorkQueue = dispatch_queue_create("com.coda.dynamiccover.worker", DISPATCH_QUEUE_CONCURRENT);
     gStateLock = [[NSObject alloc] init];
+    CodaWriteLog(@"=== 插件初始化成功 ===");
 
     Method m1 = class_getInstanceMethod([MPNowPlayingInfoCenter class], @selector(setNowPlayingInfo:));
     if (m1) gOriginalSetNowPlayingInfo = method_setImplementation(m1, (IMP)SwizzledSetNowPlayingInfo);
@@ -585,6 +560,4 @@ static void CodaDynamicCoverInit(void) {
 
     Method m5 = class_getInstanceMethod([NSURLSession class], @selector(dataTaskWithURL:completionHandler:));
     if (m5) gOriginalDataTaskWithURLHandler = method_setImplementation(m5, (IMP)SwizzledDataTaskWithURLHandler);
-dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        CodaShowDebugToast(@"[Coda封面] 插件已加载");
-    });}
+}
