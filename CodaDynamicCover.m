@@ -96,12 +96,6 @@ static NSString *MD5Hex(NSString *input) {
     return out;
 }
 
-static NSString *UrlEncodeQueryValue(NSString *str) {
-    NSMutableCharacterSet *allowed = [[NSCharacterSet URLQueryAllowedCharacterSet] mutableCopy];
-    [allowed removeCharactersInString:@"&+=?#/"];
-    return [str stringByAddingPercentEncodingWithAllowedCharacters:allowed] ?: @"";
-}
-
 // ============================================================================
 // 3. MUSIC_U 捕获
 // ============================================================================
@@ -184,7 +178,7 @@ static NSData *HttpGetSync(NSString *urlString, NSDictionary<NSString *, NSStrin
     if (!url) return nil;
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
     req.timeoutInterval = 12.0;
-    [req setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1" forHTTPHeaderField:@"User-Agent"];
+    [req setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15" forHTTPHeaderField:@"User-Agent"];
     for (NSString *k in headers) {
         [req setValue:headers[k] forHTTPHeaderField:k];
     }
@@ -193,7 +187,7 @@ static NSData *HttpGetSync(NSString *urlString, NSDictionary<NSString *, NSStrin
     __block NSData *respData = nil;
     __block NSInteger statusCode = 0;
     __block NSError *reqErr = nil;
-    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration defaultSessionConfiguration];
     NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
     [[session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
@@ -234,13 +228,22 @@ static BOOL DownloadFileSync(NSString *urlStr, NSURL *destURL) {
 // ============================================================================
 static NSArray<NSString *> *SearchAppleMusicAlbumURLs(NSString *title, NSString *artist, NSString *country) {
     NSString *keyword = artist.length > 0 ? [NSString stringWithFormat:@"%@ %@", title, artist] : title;
-    NSString *encoded = UrlEncodeQueryValue(keyword);
-    NSString *urlStr = [NSString stringWithFormat:@"https://itunes.apple.com/search?term=%@&media=music&entity=song&country=%@&limit=10", encoded, country];
+    NSURLComponents *comps = [NSURLComponents componentsWithString:@"https://itunes.apple.com/search"];
+    comps.queryItems = @[
+        [NSURLQueryItem queryItemWithName:@"term" value:keyword ?: @""],
+        [NSURLQueryItem queryItemWithName:@"media" value:@"music"],
+        [NSURLQueryItem queryItemWithName:@"entity" value:@"song"],
+        [NSURLQueryItem queryItemWithName:@"country" value:country],
+        [NSURLQueryItem queryItemWithName:@"limit" value:@"10"]
+    ];
+    NSString *urlStr = comps.URL.absoluteString;
     NSInteger status = 0;
     NSError *err = nil;
     NSData *data = HttpGetSync(urlStr, nil, &status, &err);
     if (!data) {
-        WriteLog([NSString stringWithFormat:@"Apple Music(%@) 请求失败: status=%ld, err=%@", country, (long)status, err.localizedDescription ?: @"超时"]);
+        NSString *failUrl = err.userInfo[NSURLErrorFailingURLStringErrorKey] ?: urlStr;
+        WriteLog([NSString stringWithFormat:@"Apple Music(%@) 请求失败: status=%ld, err=%@, url=%@",
+                  country, (long)status, err.localizedDescription ?: @"超时", failUrl]);
         return @[];
     }
     NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
