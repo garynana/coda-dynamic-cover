@@ -266,67 +266,104 @@ static NSArray<NSString *> *SearchAppleMusicAlbumURLs(NSString *title, NSString 
     return urls;
 }
 
-static id FindDictionaryValueByKeyPath(id obj, NSArray<NSString *> *keys) {
-    id cur = obj;
-    for (NSString *k in keys) {
-        if ([cur isKindOfClass:[NSDictionary class]]) {
-            cur = cur[k];
-        } else {
-            return nil;
+static NSString *FindM3U8Recursively(id obj, NSArray<NSString *> *preferredKeys) {
+    if ([obj isKindOfClass:[NSDictionary class]]) {
+        NSDictionary *dict = (NSDictionary *)obj;
+        // 先检查优先键名
+        for (NSString *pk in preferredKeys) {
+            id sub = dict[pk];
+            if (sub) {
+                NSString *found = FindM3U8Recursively(sub, preferredKeys);
+                if (found) return found;
+            }
+        }
+        // 再检查常见 video 字段
+        id videoVal = dict[@"video"];
+        if ([videoVal isKindOfClass:[NSString class]] && [videoVal containsString:@".m3u8"]) {
+            return videoVal;
+        }
+        for (NSString *k in dict) {
+            if ([preferredKeys containsObject:k]) continue;
+            NSString *found = FindM3U8Recursively(dict[k], preferredKeys);
+            if (found) return found;
+        }
+    } else if ([obj isKindOfClass:[NSArray class]]) {
+        for (id item in (NSArray *)obj) {
+            NSString *found = FindM3U8Recursively(item, preferredKeys);
+            if (found) return found;
+        }
+    } else if ([obj isKindOfClass:[NSString class]]) {
+        NSString *s = (NSString *)obj;
+        if ([s hasPrefix:@"https://"] && [s containsString:@".m3u8"]) {
+            return s;
         }
     }
-    return cur;
+    return nil;
 }
 
-static NSString *ExtractAppleMusicMasterM3U8FromHTML(NSString *html) {
+static NSString *ExtractAppleMusicMasterM3U8FromHTML(NSString *html, BOOL logDebug) {
     if (html.length == 0) return nil;
+
+    // 1. 优先从 serialized-server-data 的 album-detail-header 中提取
     NSRange idRange = [html rangeOfString:@"id=\"serialized-server-data\""];
-    if (idRange.location == NSNotFound) return nil;
-    NSRange tagEnd = [html rangeOfString:@">" options:0 range:NSMakeRange(idRange.location, html.length - idRange.location)];
-    if (tagEnd.location == NSNotFound) return nil;
-    NSUInteger jsonStart = NSMaxRange(tagEnd);
-    NSRange scriptEnd = [html rangeOfString:@"</script>" options:0 range:NSMakeRange(jsonStart, html.length - jsonStart)];
-    if (scriptEnd.location == NSNotFound || scriptEnd.location <= jsonStart) return nil;
-
-    NSString *jsonStr = [html substringWithRange:NSMakeRange(jsonStart, scriptEnd.location - jsonStart)];
-    NSData *jsonData = [jsonStr dataUsingEncoding:NSUTF8StringEncoding];
-    if (!jsonData) return nil;
-
-    id root = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
-    NSArray *sections = nil;
-    if ([root isKindOfClass:[NSArray class]] && [root count] > 0) {
-        sections = FindDictionaryValueByKeyPath(root[0], @[@"data", @"sections"]);
-    } else if ([root isKindOfClass:[NSDictionary class]]) {
-        sections = FindDictionaryValueByKeyPath(root, @[@"data", @"sections"]);
+    BOOL hasSerialized = (idRange.location != NSNotFound);
+    if (hasSerialized) {
+        NSRange tagEnd = [html rangeOfString:@">" options:0 range:NSMakeRange(idRange.location, html.length - idRange.location)];
+        if (tagEnd.location != NSNotFound) {
+            NSUInteger jsonStart = NSMaxRange(tagEnd);
+            NSRange scriptEnd = [html rangeOfString:@"</script>" options:0 range:NSMakeRange(jsonStart, html.length - jsonStart)];
+            if (scriptEnd.location != NSNotFound && scriptEnd.location > jsonStart) {
+                NSString *jsonStr = [html substringWithRange:NSMakeRange(jsonStart, scriptEnd.location - jsonStart)];
+                NSData *jsonData = [jsonStr dataUsingEncoding:NSUTF8StringEncoding];
+                if (jsonData) {
+                    id root = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
+                    id sectionsContainer = nil;
+                    if ([root isKindOfClass:[NSArray class]] && [root count] > 0 && [root[0] isKindOfClass:[NSDictionary class]]) {
+                        sectionsContainer = root[0][@"data"][@"sections"];
+                    } else if ([root isKindOfClass:[NSDictionary class]]) {
+                        sectionsContainer = root[@"data"][@"sections"];
+                    }
+                    if ([sectionsContainer isKindOfClass:[NSArray class]]) {
+                        for (NSDictionary *sec in (NSArray *)sectionsContainer) {
+                            if (![sec isKindOfClass:[NSDictionary class]]) continue;
+                            NSString *secID = sec[@"id"];
+                            if (![secID isKindOfClass:[NSString class]] || ![secID containsString:@"album-detail-header"]) continue;
+                            NSString *tallUrl = FindM3U8Recursively(sec, @[@"tallVideoArtwork", @"motionDetailTall", @"motionTallVideo3x4"]);
+                            if (tallUrl) {
+                                WriteLog(@"找到 Apple Music 原生 3:4 动态封面");
+                                return tallUrl;
+                            }
+                            NSString *sqUrl = FindM3U8Recursively(sec, @[@"videoArtwork", @"motionDetailSquare", @"motionSquareVideo1x1"]);
+                            if (sqUrl) {
+                                WriteLog(@"找到 Apple Music 1:1 动态封面");
+                                return sqUrl;
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
-    if (![sections isKindOfClass:[NSArray class]]) return nil;
 
-    for (NSDictionary *sec in sections) {
-        if (![sec isKindOfClass:[NSDictionary class]]) continue;
-        NSString *secID = sec[@"id"];
-        if (![secID isKindOfClass:[NSString class]] || ![secID containsString:@"album-detail-header"]) continue;
-        NSArray *items = sec[@"items"];
-        if (![items isKindOfClass:[NSArray class]] || items.count == 0) continue;
-        NSDictionary *headerItem = items[0];
-        if (![headerItem isKindOfClass:[NSDictionary class]]) continue;
+    // 2. 兜底：直接在 HTML 前半部分（推荐专辑之前）查找 mvod.itunes.apple.com/...m3u8
+    NSRange moreRange = [html rangeOfString:@"you-might-also-like"];
+    NSUInteger searchLimit = (moreRange.location != NSNotFound) ? moreRange.location : html.length;
+    NSRange mvodRange = [html rangeOfString:@"https://mvod.itunes.apple.com/" options:0 range:NSMakeRange(0, searchLimit)];
+    if (mvodRange.location != NSNotFound) {
+        NSRange endQuote = [html rangeOfString:@"\"" options:0 range:NSMakeRange(mvodRange.location, html.length - mvodRange.location)];
+        if (endQuote.location != NSNotFound) {
+            NSString *candidate = [html substringWithRange:NSMakeRange(mvodRange.location, endQuote.location - mvodRange.location)];
+            if ([candidate containsString:@".m3u8"]) {
+                WriteLog(@"从网页中兜底提取到 Apple Music 视频流");
+                return candidate;
+            }
+        }
+    }
 
-        NSString *tallUrl = FindDictionaryValueByKeyPath(headerItem, @[@"tallVideoArtwork", @"dictionary", @"motionDetailTall", @"video"]);
-        if (![tallUrl isKindOfClass:[NSString class]] || tallUrl.length == 0) {
-            tallUrl = FindDictionaryValueByKeyPath(headerItem, @[@"tallVideoArtwork", @"dictionary", @"motionTallVideo3x4", @"video"]);
-        }
-        if ([tallUrl isKindOfClass:[NSString class]] && tallUrl.length > 0) {
-            WriteLog(@"找到 Apple Music 原生 3:4 动态封面");
-            return tallUrl;
-        }
-
-        NSString *squareUrl = FindDictionaryValueByKeyPath(headerItem, @[@"videoArtwork", @"dictionary", @"motionDetailSquare", @"video"]);
-        if (![squareUrl isKindOfClass:[NSString class]] || squareUrl.length == 0) {
-            squareUrl = FindDictionaryValueByKeyPath(headerItem, @[@"videoArtwork", @"dictionary", @"motionSquareVideo1x1", @"video"]);
-        }
-        if ([squareUrl isKindOfClass:[NSString class]] && squareUrl.length > 0) {
-            WriteLog(@"找到 Apple Music 1:1 动态封面");
-            return squareUrl;
-        }
+    if (logDebug) {
+        BOOL hasMvodAnywhere = [html containsString:@"mvod.itunes.apple.com"];
+        WriteLog([NSString stringWithFormat:@"[AppleDebug] htmlLen=%lu, hasSerialized=%d, hasMvod=%d",
+                  (unsigned long)html.length, hasSerialized, hasMvodAnywhere]);
     }
     return nil;
 }
@@ -415,7 +452,8 @@ static NSString *FetchAppleMusicVideoURL(NSString *title, NSString *artist) {
         return nil;
     }
 
-    for (NSString *albumUrl in albumUrls) {
+    for (NSUInteger idx = 0; idx < albumUrls.count; idx++) {
+        NSString *albumUrl = albumUrls[idx];
         NSInteger status = 0;
         NSData *htmlData = HttpGetSync(albumUrl, @{@"Accept-Language": @"en-US,en;q=0.9,zh-CN;q=0.8"}, &status, NULL);
         if (!htmlData) {
@@ -423,7 +461,7 @@ static NSString *FetchAppleMusicVideoURL(NSString *title, NSString *artist) {
             continue;
         }
         NSString *html = [[NSString alloc] initWithData:htmlData encoding:NSUTF8StringEncoding];
-        NSString *masterM3U8 = ExtractAppleMusicMasterM3U8FromHTML(html);
+        NSString *masterM3U8 = ExtractAppleMusicMasterM3U8FromHTML(html, (idx == 0));
         if (!masterM3U8) continue;
 
         NSString *mp4Url = ResolveSingleMP4FromMasterM3U8(masterM3U8);
