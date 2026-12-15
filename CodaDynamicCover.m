@@ -379,7 +379,7 @@ static NSString *ExtractAppleMusicMasterM3U8FromHTML(NSString *html, NSString *a
         }
 
         BOOL hasM3u8Anywhere = [html containsString:@".m3u8"];
-        NSString *shortName = albumUrl.path.lastPathComponent ?: @"";
+        NSString *shortName = albumUrl.lastPathComponent ?: @"";
         WriteLog([NSString stringWithFormat:@"[AppleDebug] album=%@, len=%lu, hasM3u8=%d",
                   shortName, (unsigned long)html.length, hasM3u8Anywhere]);
     } @catch (NSException *ex) {
