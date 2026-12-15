@@ -56,7 +56,7 @@ static void WriteLog(NSString *msg) {
 static NSString *const kSavedMusicUKey = @"CodaDynamicCover_MUSIC_U";
 static NSString *gMusicU = nil;
 static NSString *gCurrentSongKey = nil;
-static NSMutableDictionary<NSString *, id> *gAnimatedArtworkCache = nil; // 值可能是 MPMediaItemAnimatedArtwork 或 NSNull(无动态封面)
+static NSMutableDictionary<NSString *, id> *gAnimatedArtworkCache = nil;
 static NSMutableSet<NSString *> *gInFlightSongs = nil;
 static NSDictionary *gLastRawNowPlayingInfo = nil;
 static __weak MPNowPlayingInfoCenter *gLastTargetCenter = nil;
@@ -85,6 +85,17 @@ static NSString *CacheDirectoryPath(void) {
     return dir;
 }
 
+static NSString *MD5Hex(NSString *input) {
+    NSData *data = [input dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_MD5_DIGEST_LENGTH];
+    CC_MD5(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *out = [NSMutableString stringWithCapacity:CC_MD5_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_MD5_DIGEST_LENGTH; i++) {
+        [out appendFormat:@"%02x", digest[i]];
+    }
+    return out;
+}
+
 // ============================================================================
 // 3. MUSIC_U 捕获
 // ============================================================================
@@ -102,6 +113,15 @@ static void TryExtractMusicUFromCookieString(NSString *cookieStr, NSString *sour
             gMusicU = [val copy];
             [[NSUserDefaults standardUserDefaults] setObject:gMusicU forKey:kSavedMusicUKey];
             [[NSUserDefaults standardUserDefaults] synchronize];
+            // 清除之前因无 MUSIC_U 标记的空缓存，让歌曲可立即重试网易云
+            @synchronized(gAnimatedArtworkCache) {
+                NSArray *keys = [gAnimatedArtworkCache allKeys];
+                for (NSString *k in keys) {
+                    if (gAnimatedArtworkCache[k] == [NSNull null]) {
+                        [gAnimatedArtworkCache removeObjectForKey:k];
+                    }
+                }
+            }
             WriteLog([NSString stringWithFormat:@"成功获取 MUSIC_U (来源:%@, 长度:%lu)", source, (unsigned long)val.length]);
         }
     }
@@ -152,19 +172,242 @@ static NSURLSessionDataTask *hooked_dataTaskWithRequestCompletion(id self, SEL _
 }
 
 // ============================================================================
-// 4. 网易云 EAPI 加解密与请求
+// 4. 通用同步 HTTP 请求
 // ============================================================================
-static NSString *MD5Hex(NSString *input) {
-    NSData *data = [input dataUsingEncoding:NSUTF8StringEncoding];
-    unsigned char digest[CC_MD5_DIGEST_LENGTH];
-    CC_MD5(data.bytes, (CC_LONG)data.length, digest);
-    NSMutableString *out = [NSMutableString stringWithCapacity:CC_MD5_DIGEST_LENGTH * 2];
-    for (int i = 0; i < CC_MD5_DIGEST_LENGTH; i++) {
-        [out appendFormat:@"%02x", digest[i]];
+static NSData *HttpGetSync(NSString *urlString, NSDictionary<NSString *, NSString *> *headers) {
+    NSURL *url = [NSURL URLWithString:urlString];
+    if (!url) return nil;
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url];
+    req.timeoutInterval = 12.0;
+    [req setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1" forHTTPHeaderField:@"User-Agent"];
+    for (NSString *k in headers) {
+        [req setValue:headers[k] forHTTPHeaderField:k];
     }
-    return out;
+
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block NSData *respData = nil;
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
+    [[session dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        if (!error) respData = data;
+        dispatch_semaphore_signal(sem);
+    }] resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(13 * NSEC_PER_SEC)));
+    [session finishTasksAndInvalidate];
+    return respData;
 }
 
+static BOOL DownloadFileSync(NSString *urlStr, NSURL *destURL) {
+    NSURL *url = [NSURL URLWithString:urlStr];
+    if (!url) return NO;
+    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+    __block BOOL ok = NO;
+    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
+    [[session downloadTaskWithURL:url completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
+        if (location && !error) {
+            [[NSFileManager defaultManager] removeItemAtURL:destURL error:nil];
+            ok = [[NSFileManager defaultManager] moveItemAtURL:location toURL:destURL error:nil];
+        }
+        dispatch_semaphore_signal(sem);
+    }] resume];
+    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)));
+    [session finishTasksAndInvalidate];
+    return ok;
+}
+
+// ============================================================================
+// 5. Apple Music 动态封面获取 (iTunes Search + 专辑页 JSON + HLS MP4 解析)
+// ============================================================================
+static NSString *SearchAppleMusicAlbumURL(NSString *title, NSString *artist, NSString *country) {
+    NSString *keyword = artist.length > 0 ? [NSString stringWithFormat:@"%@ %@", title, artist] : title;
+    NSString *encoded = [keyword stringByAddingPercentEncodingWithAllowedCharacters:[NSCharacterSet URLQueryAllowedCharacterSet]];
+    if (!encoded) return nil;
+    NSString *urlStr = [NSString stringWithFormat:@"https://itunes.apple.com/search?term=%@&media=music&entity=musicTrack&country=%@&limit=5", encoded, country];
+    NSData *data = HttpGetSync(urlStr, nil);
+    if (!data) return nil;
+    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    NSArray *results = [json isKindOfClass:[NSDictionary class]] ? json[@"results"] : nil;
+    if (![results isKindOfClass:[NSArray class]] || results.count == 0) return nil;
+    for (NSDictionary *item in results) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSString *albumUrl = item[@"collectionViewUrl"];
+        if ([albumUrl isKindOfClass:[NSString class]] && albumUrl.length > 0) {
+            return albumUrl;
+        }
+    }
+    return nil;
+}
+
+static id FindDictionaryValueByKeyPath(id obj, NSArray<NSString *> *keys) {
+    id cur = obj;
+    for (NSString *k in keys) {
+        if ([cur isKindOfClass:[NSDictionary class]]) {
+            cur = cur[k];
+        } else {
+            return nil;
+        }
+    }
+    return cur;
+}
+
+static NSString *ExtractAppleMusicMasterM3U8FromHTML(NSString *html) {
+    if (html.length == 0) return nil;
+    NSRange idRange = [html rangeOfString:@"id=\"serialized-server-data\""];
+    if (idRange.location == NSNotFound) return nil;
+    NSRange tagEnd = [html rangeOfString:@">" options:0 range:NSMakeRange(idRange.location, html.length - idRange.location)];
+    if (tagEnd.location == NSNotFound) return nil;
+    NSUInteger jsonStart = NSMaxRange(tagEnd);
+    NSRange scriptEnd = [html rangeOfString:@"</script>" options:0 range:NSMakeRange(jsonStart, html.length - jsonStart)];
+    if (scriptEnd.location == NSNotFound || scriptEnd.location <= jsonStart) return nil;
+
+    NSString *jsonStr = [html substringWithRange:NSMakeRange(jsonStart, scriptEnd.location - jsonStart)];
+    NSData *jsonData = [jsonStr dataUsingEncoding:NSUTF8StringEncoding];
+    if (!jsonData) return nil;
+
+    id root = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:nil];
+    NSArray *sections = nil;
+    if ([root isKindOfClass:[NSArray class]] && [root count] > 0) {
+        sections = FindDictionaryValueByKeyPath(root[0], @[@"data", @"sections"]);
+    } else if ([root isKindOfClass:[NSDictionary class]]) {
+        sections = FindDictionaryValueByKeyPath(root, @[@"data", @"sections"]);
+    }
+    if (![sections isKindOfClass:[NSArray class]]) return nil;
+
+    for (NSDictionary *sec in sections) {
+        if (![sec isKindOfClass:[NSDictionary class]]) continue;
+        NSString *secID = sec[@"id"];
+        if (![secID isKindOfClass:[NSString class]] || ![secID containsString:@"album-detail-header"]) continue;
+        NSArray *items = sec[@"items"];
+        if (![items isKindOfClass:[NSArray class]] || items.count == 0) continue;
+        NSDictionary *headerItem = items[0];
+        if (![headerItem isKindOfClass:[NSDictionary class]]) continue;
+
+        // 优先提取原生 3:4 竖版动态封面，其次提取 1:1 方形动态封面
+        NSString *tallUrl = FindDictionaryValueByKeyPath(headerItem, @[@"tallVideoArtwork", @"dictionary", @"motionDetailTall", @"video"]);
+        if (![tallUrl isKindOfClass:[NSString class]] || tallUrl.length == 0) {
+            tallUrl = FindDictionaryValueByKeyPath(headerItem, @[@"tallVideoArtwork", @"dictionary", @"motionTallVideo3x4", @"video"]);
+        }
+        if ([tallUrl isKindOfClass:[NSString class]] && tallUrl.length > 0) {
+            WriteLog(@"找到 Apple Music 原生 3:4 动态封面");
+            return tallUrl;
+        }
+
+        NSString *squareUrl = FindDictionaryValueByKeyPath(headerItem, @[@"videoArtwork", @"dictionary", @"motionDetailSquare", @"video"]);
+        if (![squareUrl isKindOfClass:[NSString class]] || squareUrl.length == 0) {
+            squareUrl = FindDictionaryValueByKeyPath(headerItem, @[@"videoArtwork", @"dictionary", @"motionSquareVideo1x1", @"video"]);
+        }
+        if ([squareUrl isKindOfClass:[NSString class]] && squareUrl.length > 0) {
+            WriteLog(@"找到 Apple Music 1:1 动态封面");
+            return squareUrl;
+        }
+    }
+    return nil;
+}
+
+static NSString *ResolveSingleMP4FromMasterM3U8(NSString *masterUrlStr) {
+    NSData *masterData = HttpGetSync(masterUrlStr, nil);
+    if (!masterData) return nil;
+    NSString *masterText = [[NSString alloc] initWithData:masterData encoding:NSUTF8StringEncoding];
+    if (masterText.length == 0) return nil;
+
+    NSArray<NSString *> *lines = [masterText componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    NSString *bestChildUri = nil;
+    NSString *fallbackChildUri = nil;
+
+    for (NSUInteger i = 0; i < lines.count; i++) {
+        NSString *line = [lines[i] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (![line hasPrefix:@"#EXT-X-STREAM-INF:"]) continue;
+
+        // 找下一条有效 URI
+        NSString *uri = nil;
+        for (NSUInteger j = i + 1; j < lines.count; j++) {
+            NSString *next = [lines[j] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (next.length == 0) continue;
+            if ([next hasPrefix:@"#"]) break;
+            uri = next;
+            break;
+        }
+        if (!uri) continue;
+        if (!fallbackChildUri) fallbackChildUri = uri;
+
+        BOOL isAVC = [line containsString:@"avc1"];
+        NSInteger width = 0;
+        NSRange resRange = [line rangeOfString:@"RESOLUTION="];
+        if (resRange.location != NSNotFound) {
+            NSString *sub = [line substringFromIndex:NSMaxRange(resRange)];
+            width = [sub integerValue];
+        }
+        // 优先选择 H.264 (avc1) 且宽度在 450~1100 之间的清晰度
+        if (isAVC && width >= 450 && width <= 1100) {
+            bestChildUri = uri;
+            break;
+        }
+    }
+
+    NSString *chosenChild = bestChildUri ?: fallbackChildUri;
+    if (!chosenChild) return nil;
+
+    NSURL *masterURL = [NSURL URLWithString:masterUrlStr];
+    NSURL *childURL = [NSURL URLWithString:chosenChild relativeToURL:masterURL].absoluteURL;
+    if (!childURL) return nil;
+
+    NSData *childData = HttpGetSync(childURL.absoluteString, nil);
+    if (!childData) return nil;
+    NSString *childText = [[NSString alloc] initWithData:childData encoding:NSUTF8StringEncoding];
+    if (childText.length == 0) return nil;
+
+    NSString *mp4Uri = nil;
+    NSArray<NSString *> *childLines = [childText componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    for (NSString *rawLine in childLines) {
+        NSString *line = [rawLine stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if ([line hasPrefix:@"#EXT-X-MAP:"]) {
+            NSRange uRange = [line rangeOfString:@"URI=\""];
+            if (uRange.location != NSNotFound) {
+                NSString *sub = [line substringFromIndex:NSMaxRange(uRange)];
+                NSRange endQuote = [sub rangeOfString:@"\""];
+                if (endQuote.location != NSNotFound) {
+                    mp4Uri = [sub substringToIndex:endQuote.location];
+                    break;
+                }
+            }
+        } else if (![line hasPrefix:@"#"] && [line.lowercaseString containsString:@".mp4"]) {
+            mp4Uri = line;
+            break;
+        }
+    }
+    if (!mp4Uri) return nil;
+    NSURL *mp4URL = [NSURL URLWithString:mp4Uri relativeToURL:childURL].absoluteURL;
+    return mp4URL.absoluteString;
+}
+
+static NSString *FetchAppleMusicVideoURL(NSString *title, NSString *artist) {
+    NSString *albumUrl = SearchAppleMusicAlbumURL(title, artist, @"cn");
+    if (!albumUrl) {
+        albumUrl = SearchAppleMusicAlbumURL(title, artist, @"us");
+    }
+    if (!albumUrl) {
+        WriteLog(@"Apple Music 未搜索到匹配专辑");
+        return nil;
+    }
+    NSData *htmlData = HttpGetSync(albumUrl, @{@"Accept-Language": @"zh-CN,zh;q=0.9,en;q=0.8"});
+    if (!htmlData) return nil;
+    NSString *html = [[NSString alloc] initWithData:htmlData encoding:NSUTF8StringEncoding];
+    NSString *masterM3U8 = ExtractAppleMusicMasterM3U8FromHTML(html);
+    if (!masterM3U8) {
+        WriteLog(@"Apple Music 该专辑无动态封面");
+        return nil;
+    }
+    NSString *mp4Url = ResolveSingleMP4FromMasterM3U8(masterM3U8);
+    if (mp4Url) {
+        WriteLog(@"解析到 Apple Music MP4 地址");
+    }
+    return mp4Url;
+}
+
+// ============================================================================
+// 6. 网易云 EAPI 加解密与请求
+// ============================================================================
 static NSString *EncryptEapiParams(NSString *apiPath, NSDictionary *payload) {
     NSError *err = nil;
     NSData *jsonData = [NSJSONSerialization dataWithJSONObject:payload options:0 error:&err];
@@ -236,7 +479,7 @@ static NSDictionary *SendEapiSync(NSString *urlString, NSString *apiPath, NSDict
     return [obj isKindOfClass:[NSDictionary class]] ? obj : nil;
 }
 
-static NSString *SearchSongID(NSString *title, NSString *artist, NSString *musicU) {
+static NSString *SearchNetEaseSongID(NSString *title, NSString *artist, NSString *musicU) {
     NSString *keyword = artist.length > 0 ? [NSString stringWithFormat:@"%@ %@", title, artist] : title;
     NSDictionary *payload = @{
         @"s": keyword ?: @"",
@@ -253,7 +496,7 @@ static NSString *SearchSongID(NSString *title, NSString *artist, NSString *music
     return songID ? [NSString stringWithFormat:@"%@", songID] : nil;
 }
 
-static NSString *FetchDynamicCoverURL(NSString *songID, NSString *musicU) {
+static NSString *FetchNetEaseDynamicCoverURL(NSString *songID, NSString *musicU) {
     NSDictionary *payload = @{
         @"songId": @([songID longLongValue]),
         @"header": @{@"os": @"ios", @"appver": @"9.0.0"}
@@ -268,7 +511,7 @@ static NSString *FetchDynamicCoverURL(NSString *songID, NSString *musicU) {
             videoUrl = u;
         }
     }
-    WriteLog([NSString stringWithFormat:@"动态封面接口返回 code=%ld, url=%@", (long)code, videoUrl ?: @"空"]);
+    WriteLog([NSString stringWithFormat:@"网易云接口返回 code=%ld, url=%@", (long)code, videoUrl ?: @"空"]);
     if ([videoUrl hasPrefix:@"http://"]) {
         videoUrl = [@"https://" stringByAppendingString:[videoUrl substringFromIndex:7]];
     }
@@ -276,28 +519,9 @@ static NSString *FetchDynamicCoverURL(NSString *songID, NSString *musicU) {
 }
 
 // ============================================================================
-// 5. 视频下载、3:4 裁切与 3:4 预览图提取
+// 7. 视频 3:4 适配与 3:4 预览图提取
 // ============================================================================
-static BOOL DownloadFileSync(NSString *urlStr, NSURL *destURL) {
-    NSURL *url = [NSURL URLWithString:urlStr];
-    if (!url) return NO;
-    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    __block BOOL ok = NO;
-    NSURLSessionConfiguration *cfg = [NSURLSessionConfiguration ephemeralSessionConfiguration];
-    NSURLSession *session = [NSURLSession sessionWithConfiguration:cfg];
-    [[session downloadTaskWithURL:url completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
-        if (location && !error) {
-            [[NSFileManager defaultManager] removeItemAtURL:destURL error:nil];
-            ok = [[NSFileManager defaultManager] moveItemAtURL:location toURL:destURL error:nil];
-        }
-        dispatch_semaphore_signal(sem);
-    }] resume];
-    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(30 * NSEC_PER_SEC)));
-    [session finishTasksAndInvalidate];
-    return ok;
-}
-
-static BOOL CropVideoTo3x4Sync(NSURL *srcURL, NSURL *dstURL) {
+static BOOL EnsureVideo3x4Sync(NSURL *srcURL, NSURL *dstURL) {
     AVURLAsset *asset = [AVURLAsset assetWithURL:srcURL];
     AVAssetTrack *videoTrack = [asset tracksWithMediaType:AVMediaTypeVideo].firstObject;
     if (!videoTrack) return NO;
@@ -308,7 +532,14 @@ static BOOL CropVideoTo3x4Sync(NSURL *srcURL, NSURL *dstURL) {
     CGFloat srcH = fabs(transformed.size.height);
     if (srcW <= 0 || srcH <= 0) return NO;
 
-    WriteLog([NSString stringWithFormat:@"原视频 %.0fx%.0f, 目标 3:4", srcW, srcH]);
+    // 若本身已是 3:4（如 Apple Music 原生竖版视频），直接复用无需二次转码
+    if (fabs((srcW / srcH) - 0.75) < 0.02) {
+        WriteLog([NSString stringWithFormat:@"视频已是 3:4 (%.0fx%.0f)，免裁切直接使用", srcW, srcH]);
+        [[NSFileManager defaultManager] removeItemAtURL:dstURL error:nil];
+        return [[NSFileManager defaultManager] moveItemAtURL:srcURL toURL:dstURL error:nil];
+    }
+
+    WriteLog([NSString stringWithFormat:@"原视频 %.0fx%.0f, 裁切至 3:4", srcW, srcH]);
 
     CGFloat cropW, cropH;
     if (srcW / srcH > 0.75) {
@@ -394,12 +625,11 @@ static UIImage *Extract3x4PreviewImage(NSURL *videoURL, UIImage *fallbackArtwork
     }
     UIImage *fallback = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
-    WriteLog([NSString stringWithFormat:@"使用兜底 3:4 预览图: %.0fx%.0f", fallback.size.width, fallback.size.height]);
     return fallback;
 }
 
 // ============================================================================
-// 6. 锁屏注入逻辑
+// 8. 锁屏注入主流程
 // ============================================================================
 static NSString *PreferredAnimatedArtworkKey(void) {
     if (@available(iOS 26.0, *)) {
@@ -414,9 +644,9 @@ static NSString *PreferredAnimatedArtworkKey(void) {
     return nil;
 }
 
-static id BuildAnimatedArtwork(NSString *songID, NSURL *localVideoURL, UIImage *previewImage) {
+static id BuildAnimatedArtwork(NSString *cacheHash, NSURL *localVideoURL, UIImage *previewImage) {
     if (@available(iOS 26.0, *)) {
-        NSString *artworkID = [NSString stringWithFormat:@"coda_%@_3x4", songID];
+        NSString *artworkID = [NSString stringWithFormat:@"coda_%@_3x4", cacheHash];
         MPMediaItemAnimatedArtwork *anim = [[MPMediaItemAnimatedArtwork alloc]
             initWithArtworkID:artworkID
             previewImageRequestHandler:^(CGSize requestedSize, void (^completionHandler)(UIImage * _Nullable)) {
@@ -450,13 +680,6 @@ static void MarkNoDynamicCover(NSString *songKey) {
 
 static void ProcessSongForDynamicCover(NSString *songKey, NSString *title, NSString *artist, UIImage *fallbackSquareImg) {
     EnsureGlobals();
-    NSString *musicU = gMusicU;
-    if (musicU.length == 0) {
-        WriteLog(@"中止: 未找到 MUSIC_U");
-        @synchronized(gInFlightSongs) { [gInFlightSongs removeObject:songKey]; }
-        return;
-    }
-
     NSString *animatedKey = PreferredAnimatedArtworkKey();
     if (!animatedKey) {
         WriteLog(@"中止: 当前系统不支持动态封面 Key");
@@ -464,33 +687,47 @@ static void ProcessSongForDynamicCover(NSString *songKey, NSString *title, NSStr
         return;
     }
 
-    NSString *songID = SearchSongID(title, artist, musicU);
-    if (songID.length == 0) {
-        WriteLog(@"中止: 未匹配到网易云 songID");
-        MarkNoDynamicCover(songKey);
-        return;
-    }
-    WriteLog([NSString stringWithFormat:@"匹配到 songID: %@", songID]);
-
+    NSString *cacheHash = MD5Hex(songKey);
     NSString *cacheDir = CacheDirectoryPath();
-    NSURL *rawURL = [NSURL fileURLWithPath:[cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_raw.mp4", songID]]];
-    NSURL *croppedURL = [NSURL fileURLWithPath:[cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_3x4.mp4", songID]]];
+    NSURL *rawURL = [NSURL fileURLWithPath:[cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_raw.mp4", cacheHash]]];
+    NSURL *croppedURL = [NSURL fileURLWithPath:[cacheDir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_3x4.mp4", cacheHash]]];
 
     if ([[NSFileManager defaultManager] fileExistsAtPath:croppedURL.path]) {
         WriteLog(@"命中本地视频缓存");
     } else {
-        NSString *videoUrlStr = FetchDynamicCoverURL(songID, musicU);
+        // 1. 优先尝试 Apple Music 原生 3:4（无需登录）
+        NSString *videoUrlStr = FetchAppleMusicVideoURL(title, artist);
+        NSString *sourceName = @"Apple Music";
+
+        // 2. 若 Apple Music 无结果，兜底尝试网易云
+        if (videoUrlStr.length == 0) {
+            NSString *musicU = gMusicU;
+            if (musicU.length == 0) {
+                WriteLog(@"提示: 未找到 MUSIC_U，跳过网易云兜底");
+                MarkNoDynamicCover(songKey);
+                return;
+            }
+            NSString *songID = SearchNetEaseSongID(title, artist, musicU);
+            if (songID.length > 0) {
+                WriteLog([NSString stringWithFormat:@"网易云匹配到 songID: %@", songID]);
+                videoUrlStr = FetchNetEaseDynamicCoverURL(songID, musicU);
+                sourceName = @"网易云";
+            } else {
+                WriteLog(@"网易云未匹配到 songID");
+            }
+        }
+
         if (videoUrlStr.length == 0) {
             MarkNoDynamicCover(songKey);
             return;
         }
         if (!DownloadFileSync(videoUrlStr, rawURL)) {
-            WriteLog(@"视频下载失败");
+            WriteLog([NSString stringWithFormat:@"%@ 视频下载失败", sourceName]);
             @synchronized(gInFlightSongs) { [gInFlightSongs removeObject:songKey]; }
             return;
         }
-        WriteLog(@"视频下载并保存成功");
-        if (!CropVideoTo3x4Sync(rawURL, croppedURL)) {
+        WriteLog([NSString stringWithFormat:@"%@ 视频下载成功", sourceName]);
+        if (!EnsureVideo3x4Sync(rawURL, croppedURL)) {
             @synchronized(gInFlightSongs) { [gInFlightSongs removeObject:songKey]; }
             return;
         }
@@ -498,7 +735,7 @@ static void ProcessSongForDynamicCover(NSString *songKey, NSString *title, NSStr
     }
 
     UIImage *previewImage = Extract3x4PreviewImage(croppedURL, fallbackSquareImg);
-    id animArtwork = BuildAnimatedArtwork(songID, croppedURL, previewImage);
+    id animArtwork = BuildAnimatedArtwork(cacheHash, croppedURL, previewImage);
     if (!animArtwork) {
         @synchronized(gInFlightSongs) { [gInFlightSongs removeObject:songKey]; }
         return;
@@ -563,7 +800,6 @@ static void hooked_setNowPlayingInfo(id self, SEL _cmd, NSDictionary *nowPlaying
     }
 
     if (cachedAnim == [NSNull null]) {
-        // 已知该歌曲无动态封面，直接透传，不重复查询
         orig_setNowPlayingInfo(self, _cmd, nowPlayingInfo);
         return;
     }
@@ -599,7 +835,7 @@ static void hooked_setNowPlayingInfo(id self, SEL _cmd, NSDictionary *nowPlaying
 }
 
 // ============================================================================
-// 7. 构造函数 (Swizzle)
+// 9. 构造函数 (Swizzle)
 // ============================================================================
 static void SwizzleMethod(Class cls, SEL sel, IMP newIMP, IMP *outOrig) {
     if (!cls) return;
@@ -612,7 +848,7 @@ static void SwizzleMethod(Class cls, SEL sel, IMP newIMP, IMP *outOrig) {
 __attribute__((constructor))
 static void CodaDynamicCoverInit(void) {
     EnsureGlobals();
-    WriteLog(@"=== 插件初始化成功 ===");
+    WriteLog(@"=== 插件初始化成功 (Apple Music + 网易云双源) ===");
     SwizzleMethod([MPNowPlayingInfoCenter class], @selector(setNowPlayingInfo:), (IMP)hooked_setNowPlayingInfo, (IMP *)&orig_setNowPlayingInfo);
     SwizzleMethod([NSMutableURLRequest class], @selector(setValue:forHTTPHeaderField:), (IMP)hooked_reqSetValue, (IMP *)&orig_reqSetValue);
     SwizzleMethod([NSMutableURLRequest class], @selector(setAllHTTPHeaderFields:), (IMP)hooked_reqSetAllHeaders, (IMP *)&orig_reqSetAllHeaders);
