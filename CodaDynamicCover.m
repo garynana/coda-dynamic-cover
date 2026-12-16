@@ -587,7 +587,7 @@ static NSString *FetchNetEaseDynamicCoverURL(NSString *songName, NSString *artis
     }
 }
 
-#pragma mark - 视频 3:4 适配、首帧提取与呼吸缩放合成
+#pragma mark - 视频 3:4 适配、首帧提取与多风格随机动态合成
 
 static UIImage *Extract3x4PreviewImage(NSString *mp4Path) {
     if (mp4Path.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:mp4Path]) {
@@ -693,7 +693,120 @@ static BOOL EnsureVideo3x4Sync(NSString *rawPath, NSString *outPath) {
     return NO;
 }
 
-static BOOL GenerateBreathingVideoSync(UIImage *coverImage, NSString *outPath) {
+// 预渲染：铺满 540x720 的高清底图
+static UIImage *MakeAspectFillImage(UIImage *src, CGSize targetSize) {
+    UIGraphicsBeginImageContextWithOptions(targetSize, YES, 1.0);
+    CGFloat imgW = MAX(src.size.width, 1.0);
+    CGFloat imgH = MAX(src.size.height, 1.0);
+    CGFloat scale = MAX(targetSize.width / imgW, targetSize.height / imgH);
+    CGFloat drawW = imgW * scale;
+    CGFloat drawH = imgH * scale;
+    [src drawInRect:CGRectMake((targetSize.width - drawW) * 0.5, (targetSize.height - drawH) * 0.5, drawW, drawH)];
+    UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return out;
+}
+
+// 预渲染：柔和模糊暗底（零 CoreImage 链接依赖，极速散景）
+static UIImage *MakeBlurredBackdropImage(UIImage *src, CGSize targetSize) {
+    UIImage *tiny1 = MakeAspectFillImage(src, CGSizeMake(24, 32));
+    UIImage *tiny2 = MakeAspectFillImage(tiny1, CGSizeMake(54, 72));
+
+    UIGraphicsBeginImageContextWithOptions(targetSize, YES, 1.0);
+    [tiny2 drawInRect:CGRectMake(0, 0, targetSize.width, targetSize.height)];
+    [[UIColor colorWithWhite:0.0 alpha:0.35] setFill];
+    UIRectFillUsingBlendMode(CGRectMake(0, 0, targetSize.width, targetSize.height), kCGBlendModeNormal);
+    UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return out;
+}
+
+// 预渲染：黑胶唱片圆形封面（带外圈唱片边、细纹路与中心小圆孔）
+static UIImage *MakeVinylDiscImage(UIImage *src, CGFloat size) {
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(size, size), NO, 1.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+
+    // 圆形封面裁切
+    CGRect discRect = CGRectMake(6, 6, size - 12, size - 12);
+    CGContextSaveGState(ctx);
+    CGContextAddEllipseInRect(ctx, discRect);
+    CGContextClip(ctx);
+
+    CGFloat imgW = MAX(src.size.width, 1.0);
+    CGFloat imgH = MAX(src.size.height, 1.0);
+    CGFloat fillScale = MAX(discRect.size.width / imgW, discRect.size.height / imgH);
+    CGFloat drawW = imgW * fillScale;
+    CGFloat drawH = imgH * fillScale;
+    [src drawInRect:CGRectMake(CGRectGetMidX(discRect) - drawW * 0.5, CGRectGetMidY(discRect) - drawH * 0.5, drawW, drawH)];
+
+    // 细腻唱片微纹环
+    [[UIColor colorWithWhite:1.0 alpha:0.10] setStroke];
+    CGContextSetLineWidth(ctx, 1.0);
+    CGContextStrokeEllipseInRect(ctx, CGRectInset(discRect, 14, 14));
+    CGContextStrokeEllipseInRect(ctx, CGRectInset(discRect, 34, 34));
+    CGContextRestoreGState(ctx);
+
+    // 外圈高光边框
+    [[UIColor colorWithWhite:1.0 alpha:0.28] setStroke];
+    CGContextSetLineWidth(ctx, 2.0);
+    CGContextStrokeEllipseInRect(ctx, discRect);
+
+    // 中心黑胶孔
+    CGFloat holeSize = 36.0;
+    CGRect holeRect = CGRectMake((size - holeSize) * 0.5, (size - holeSize) * 0.5, holeSize, holeSize);
+    [[UIColor colorWithWhite:0.08 alpha:0.88] setFill];
+    CGContextFillEllipseInRect(ctx, holeRect);
+    [[UIColor colorWithWhite:1.0 alpha:0.35] setStroke];
+    CGContextSetLineWidth(ctx, 1.5);
+    CGContextStrokeEllipseInRect(ctx, holeRect);
+
+    UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return out;
+}
+
+// 预渲染：带柔和阴影与圆角的悬浮卡片
+static UIImage *MakeFloatingCardImage(UIImage *src, CGFloat cardSize, CGFloat canvasSize) {
+    UIGraphicsBeginImageContextWithOptions(CGSizeMake(canvasSize, canvasSize), NO, 1.0);
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+
+    CGFloat origin = (canvasSize - cardSize) * 0.5;
+    CGRect cardRect = CGRectMake(origin, origin, cardSize, cardSize);
+    UIBezierPath *path = [UIBezierPath bezierPathWithRoundedRect:cardRect cornerRadius:26.0];
+
+    CGContextSaveGState(ctx);
+    CGContextSetShadowWithColor(ctx, CGSizeMake(0, 14), 24.0, [UIColor colorWithWhite:0.0 alpha:0.55].CGColor);
+    [[UIColor blackColor] setFill];
+    [path fill];
+    CGContextRestoreGState(ctx);
+
+    CGContextSaveGState(ctx);
+    [path addClip];
+    CGFloat imgW = MAX(src.size.width, 1.0);
+    CGFloat imgH = MAX(src.size.height, 1.0);
+    CGFloat fillScale = MAX(cardSize / imgW, cardSize / imgH);
+    CGFloat drawW = imgW * fillScale;
+    CGFloat drawH = imgH * fillScale;
+    [src drawInRect:CGRectMake(CGRectGetMidX(cardRect) - drawW * 0.5, CGRectGetMidY(cardRect) - drawH * 0.5, drawW, drawH)];
+    CGContextRestoreGState(ctx);
+
+    [[UIColor colorWithWhite:1.0 alpha:0.18] setStroke];
+    path.lineWidth = 1.5;
+    [path stroke];
+
+    UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
+    UIGraphicsEndImageContext();
+    return out;
+}
+
+typedef NS_ENUM(NSInteger, CodaDynamicStyle) {
+    CodaDynamicStyleBreathing = 0,
+    CodaDynamicStyleVinylSpin = 1,
+    CodaDynamicStyleFloatingCard = 2,
+    CodaDynamicStyleShimmerSweep = 3
+};
+
+static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPath) {
     if (!coverImage || !coverImage.CGImage || outPath.length == 0) return NO;
 
     static void *cvHandle = NULL;
@@ -714,7 +827,7 @@ static BOOL GenerateBreathingVideoSync(UIImage *coverImage, NSString *outPath) {
         pRelease = dlsym(RTLD_DEFAULT, "CVPixelBufferRelease");
     });
     if (!pPoolCreate || !pLock || !pUnlock || !pGetBase || !pGetBytesPerRow || !pRelease) {
-        WriteLog(@"CoreVideo 符号解析失败，跳过呼吸缩放生成");
+        WriteLog(@"CoreVideo 符号解析失败，跳过动态合成");
         return NO;
     }
 
@@ -723,7 +836,11 @@ static BOOL GenerateBreathingVideoSync(UIImage *coverImage, NSString *outPath) {
     const NSInteger fps = 30;
     const NSInteger totalFrames = 180; // 6 秒无缝循环
 
-    NSString *tmpOut = [outPath stringByAppendingString:@".breath.tmp.mp4"];
+    CodaDynamicStyle style = (CodaDynamicStyle)arc4random_uniform(4);
+    NSArray<NSString *> *styleNames = @[@"呼吸缩放", @"黑胶旋转", @"悬浮卡片", @"极光流光"];
+    NSString *styleName = styleNames[(NSUInteger)style];
+
+    NSString *tmpOut = [outPath stringByAppendingString:@".fx.tmp.mp4"];
     [[NSFileManager defaultManager] removeItemAtPath:tmpOut error:nil];
     [[NSFileManager defaultManager] removeItemAtPath:outPath error:nil];
 
@@ -736,7 +853,7 @@ static BOOL GenerateBreathingVideoSync(UIImage *coverImage, NSString *outPath) {
         AVVideoWidthKey: @(width),
         AVVideoHeightKey: @(height),
         AVVideoCompressionPropertiesKey: @{
-            AVVideoAverageBitRateKey: @(2200000),
+            AVVideoAverageBitRateKey: @(2400000),
             AVVideoMaxKeyFrameIntervalKey: @(30)
         }
     };
@@ -754,29 +871,38 @@ static BOOL GenerateBreathingVideoSync(UIImage *coverImage, NSString *outPath) {
 
     if (![writer canAddInput:writerInput]) return NO;
     [writer addInput:writerInput];
-
     if (![writer startWriting]) return NO;
     [writer startSessionAtSourceTime:kCMTimeZero];
 
-    UIGraphicsBeginImageContextWithOptions(CGSizeMake(width, height), YES, 1.0);
-    CGFloat imgW = coverImage.size.width;
-    CGFloat imgH = coverImage.size.height;
-    CGFloat fillScale = MAX((CGFloat)width / MAX(imgW, 1.0), (CGFloat)height / MAX(imgH, 1.0));
-    CGFloat baseW = imgW * fillScale;
-    CGFloat baseH = imgH * fillScale;
-    CGRect baseRect = CGRectMake(((CGFloat)width - baseW) * 0.5, ((CGFloat)height - baseH) * 0.5, baseW, baseH);
-    [coverImage drawInRect:baseRect];
-    UIImage *normalizedBase = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
+    // 按选定动效预渲染素材
+    UIImage *fullCoverImg = nil;
+    UIImage *backdropImg = nil;
+    UIImage *vinylImg = nil;
+    UIImage *cardImg = nil;
 
-    CGImageRef cgCover = normalizedBase.CGImage;
-    if (!cgCover) {
-        [writer cancelWriting];
-        return NO;
+    if (style == CodaDynamicStyleBreathing || style == CodaDynamicStyleShimmerSweep) {
+        fullCoverImg = MakeAspectFillImage(coverImage, CGSizeMake(width, height));
+    } else if (style == CodaDynamicStyleVinylSpin) {
+        backdropImg = MakeBlurredBackdropImage(coverImage, CGSizeMake(width, height));
+        vinylImg = MakeVinylDiscImage(coverImage, 410.0);
+    } else if (style == CodaDynamicStyleFloatingCard) {
+        backdropImg = MakeBlurredBackdropImage(coverImage, CGSizeMake(width, height));
+        cardImg = MakeFloatingCardImage(coverImage, 400.0, 480.0);
     }
 
     CGColorSpaceRef colorSpace = CGColorSpaceCreateDeviceRGB();
     CGBitmapInfo bitmapInfo = kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst;
+
+    CGGradientRef shimmerGradient = NULL;
+    if (style == CodaDynamicStyleShimmerSweep) {
+        NSArray *colors = @[
+            (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
+            (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.24].CGColor,
+            (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor
+        ];
+        CGFloat locs[] = {0.0, 0.5, 1.0};
+        shimmerGradient = CGGradientCreateWithColors(colorSpace, (__bridge CFArrayRef)colors, locs);
+    }
 
     for (NSInteger i = 0; i < totalFrames; i++) {
         @autoreleasepool {
@@ -786,6 +912,7 @@ static BOOL GenerateBreathingVideoSync(UIImage *coverImage, NSString *outPath) {
                 waitCount++;
             }
             if (!writerInput.readyForMoreMediaData) {
+                if (shimmerGradient) CGGradientRelease(shimmerGradient);
                 CGColorSpaceRelease(colorSpace);
                 [writer cancelWriting];
                 [[NSFileManager defaultManager] removeItemAtPath:tmpOut error:nil];
@@ -794,6 +921,7 @@ static BOOL GenerateBreathingVideoSync(UIImage *coverImage, NSString *outPath) {
 
             CVPixelBufferRef pb = NULL;
             if (pPoolCreate(kCFAllocatorDefault, adaptor.pixelBufferPool, &pb) != 0 || !pb) {
+                if (shimmerGradient) CGGradientRelease(shimmerGradient);
                 CGColorSpaceRelease(colorSpace);
                 [writer cancelWriting];
                 [[NSFileManager defaultManager] removeItemAtPath:tmpOut error:nil];
@@ -807,13 +935,51 @@ static BOOL GenerateBreathingVideoSync(UIImage *coverImage, NSString *outPath) {
             if (ctx) {
                 double t = (double)i / (double)totalFrames;
                 double wave = 0.5 - 0.5 * cos(2.0 * M_PI * t);
-                CGFloat scale = 1.0 + 0.07 * (CGFloat)wave;
-                CGFloat drawW = (CGFloat)width * scale;
-                CGFloat drawH = (CGFloat)height * scale;
-                CGRect drawRect = CGRectMake(((CGFloat)width - drawW) * 0.5, ((CGFloat)height - drawH) * 0.5, drawW, drawH);
-
                 CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
-                CGContextDrawImage(ctx, drawRect, cgCover);
+
+                if (style == CodaDynamicStyleBreathing && fullCoverImg.CGImage) {
+                    CGFloat scale = 1.0 + 0.07 * (CGFloat)wave;
+                    CGFloat drawW = (CGFloat)width * scale;
+                    CGFloat drawH = (CGFloat)height * scale;
+                    CGRect drawRect = CGRectMake(((CGFloat)width - drawW) * 0.5, ((CGFloat)height - drawH) * 0.5, drawW, drawH);
+                    CGContextDrawImage(ctx, drawRect, fullCoverImg.CGImage);
+
+                } else if (style == CodaDynamicStyleVinylSpin && backdropImg.CGImage && vinylImg.CGImage) {
+                    CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), backdropImg.CGImage);
+                    CGContextSaveGState(ctx);
+                    CGContextTranslateCTM(ctx, (CGFloat)width * 0.5, (CGFloat)height * 0.5);
+                    CGContextRotateCTM(ctx, -(CGFloat)(2.0 * M_PI * t)); // 6 秒整圈旋转，首尾无缝
+                    CGFloat d = 410.0;
+                    CGContextDrawImage(ctx, CGRectMake(-d * 0.5, -d * 0.5, d, d), vinylImg.CGImage);
+                    CGContextRestoreGState(ctx);
+
+                } else if (style == CodaDynamicStyleFloatingCard && backdropImg.CGImage && cardImg.CGImage) {
+                    CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), backdropImg.CGImage);
+                    CGFloat dx = (CGFloat)(8.0 * sin(2.0 * M_PI * t));
+                    CGFloat dy = (CGFloat)(12.0 * cos(2.0 * M_PI * t));
+                    CGFloat scale = 1.0 + 0.035 * (CGFloat)wave;
+                    CGFloat cSize = 480.0 * scale;
+                    CGRect drawRect = CGRectMake(((CGFloat)width - cSize) * 0.5 + dx, ((CGFloat)height - cSize) * 0.5 + dy, cSize, cSize);
+                    CGContextDrawImage(ctx, drawRect, cardImg.CGImage);
+
+                } else if (style == CodaDynamicStyleShimmerSweep && fullCoverImg.CGImage) {
+                    CGFloat scale = 1.0 + 0.04 * (CGFloat)wave;
+                    CGFloat drawW = (CGFloat)width * scale;
+                    CGFloat drawH = (CGFloat)height * scale;
+                    CGRect drawRect = CGRectMake(((CGFloat)width - drawW) * 0.5, ((CGFloat)height - drawH) * 0.5, drawW, drawH);
+                    CGContextDrawImage(ctx, drawRect, fullCoverImg.CGImage);
+
+                    if (shimmerGradient) {
+                        // t 在 0.0~0.75 期间从左下方扫到右上方，0.75~1.0 在画面外保证无缝衔接
+                        if (t < 0.75) {
+                            double p = t / 0.75;
+                            CGFloat offset = (CGFloat)(-450.0 + p * 1450.0);
+                            CGPoint startPt = CGPointMake(offset - 160.0, offset - 220.0);
+                            CGPoint endPt = CGPointMake(offset + 160.0, offset + 220.0);
+                            CGContextDrawLinearGradient(ctx, shimmerGradient, startPt, endPt, 0);
+                        }
+                    }
+                }
                 CGContextRelease(ctx);
             }
             pUnlock(pb, 0);
@@ -822,6 +988,7 @@ static BOOL GenerateBreathingVideoSync(UIImage *coverImage, NSString *outPath) {
             BOOL appended = [adaptor appendPixelBuffer:pb withPresentationTime:pts];
             pRelease(pb);
             if (!appended) {
+                if (shimmerGradient) CGGradientRelease(shimmerGradient);
                 CGColorSpaceRelease(colorSpace);
                 [writer cancelWriting];
                 [[NSFileManager defaultManager] removeItemAtPath:tmpOut error:nil];
@@ -830,6 +997,7 @@ static BOOL GenerateBreathingVideoSync(UIImage *coverImage, NSString *outPath) {
         }
     }
 
+    if (shimmerGradient) CGGradientRelease(shimmerGradient);
     CGColorSpaceRelease(colorSpace);
     [writerInput markAsFinished];
 
@@ -841,12 +1009,12 @@ static BOOL GenerateBreathingVideoSync(UIImage *coverImage, NSString *outPath) {
 
     if (writer.status == AVAssetWriterStatusCompleted && [[NSFileManager defaultManager] fileExistsAtPath:tmpOut]) {
         [[NSFileManager defaultManager] moveItemAtPath:tmpOut toPath:outPath error:nil];
-        WriteLog(@"静态封面呼吸缩放生成成功: 540x720 (6s)");
+        WriteLog(@"静态封面随机动效 [%@] 生成成功: 540x720 (6s)", styleName);
         return YES;
     }
 
     [[NSFileManager defaultManager] removeItemAtPath:tmpOut error:nil];
-    WriteLog(@"静态封面呼吸缩放生成失败 status=%ld", (long)writer.status);
+    WriteLog(@"静态封面随机动效 [%@] 生成失败 status=%ld", styleName, (long)writer.status);
     return NO;
 }
 
@@ -900,7 +1068,7 @@ static void InjectAnimatedArtworkIntoCenter(id animatedArtwork, NSUInteger expec
 static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSString *songKey, UIImage *staticCover, NSUInteger gen) {
     NSString *cacheKey = MD5Hex(songKey);
     NSString *officialMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_3x4.mp4", cacheKey]];
-    NSString *breathMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_%@_breath_3x4.mp4", cacheKey, @"v1"]];
+    NSString *fxMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_v2_fx_3x4.mp4", cacheKey]];
 
     // 1. 优先命中官方动态封面本地缓存
     if ([[NSFileManager defaultManager] fileExistsAtPath:officialMp4Path]) {
@@ -954,17 +1122,17 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
         }
     }
 
-    // 4. 兜底：静态封面本地呼吸缩放动效
+    // 4. 兜底：随机生成静态封面动态效果
     if (staticCover) {
-        BOOL hasBreath = [[NSFileManager defaultManager] fileExistsAtPath:breathMp4Path];
-        if (hasBreath) {
-            WriteLog(@"命中本地呼吸缩放缓存");
+        BOOL hasFx = [[NSFileManager defaultManager] fileExistsAtPath:fxMp4Path];
+        if (hasFx) {
+            WriteLog(@"命中本地随机动效缓存");
         } else {
-            hasBreath = GenerateBreathingVideoSync(staticCover, breathMp4Path);
+            hasFx = GenerateRandomDynamicVideoSync(staticCover, fxMp4Path);
         }
-        if (hasBreath) {
-            UIImage *preview = Extract3x4PreviewImage(breathMp4Path);
-            id animated = BuildAnimatedArtworkWithFile(breathMp4Path, preview);
+        if (hasFx) {
+            UIImage *preview = Extract3x4PreviewImage(fxMp4Path);
+            id animated = BuildAnimatedArtworkWithFile(fxMp4Path, preview);
             if (animated) {
                 @synchronized(gStateLock) {
                     gAnimatedArtworkCache[songKey] = animated;
@@ -1072,5 +1240,5 @@ static void CodaDynamicCoverInit(void) {
         orig_setAllHTTPHeaderFields = method_setImplementation(m3, (IMP)hooked_setAllHTTPHeaderFields);
     }
 
-    WriteLog(@"=== 插件初始化成功 (Apple Music + 网易云 + 呼吸缩放兜底) ===");
+    WriteLog(@"=== 插件初始化成功 (Apple Music + 网易云 + 4种随机动效兜底) ===");
 }
