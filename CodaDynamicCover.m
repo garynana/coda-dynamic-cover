@@ -693,7 +693,7 @@ static BOOL EnsureVideo3x4Sync(NSString *rawPath, NSString *outPath) {
     return NO;
 }
 
-// 预渲染：铺满 540x720 的高清底图
+// 预渲染：铺满目标尺寸的高清底图
 static UIImage *MakeAspectFillImage(UIImage *src, CGSize targetSize) {
     UIGraphicsBeginImageContextWithOptions(targetSize, YES, 1.0);
     CGFloat imgW = MAX(src.size.width, 1.0);
@@ -707,14 +707,50 @@ static UIImage *MakeAspectFillImage(UIImage *src, CGSize targetSize) {
     return out;
 }
 
-// 预渲染：柔和模糊暗底（零 CoreImage 链接依赖，极速散景）
+// 预渲染：真正丝滑的 CIGaussianBlur 高斯模糊暗底（动态加载 CoreImage，零编译链接依赖）
 static UIImage *MakeBlurredBackdropImage(UIImage *src, CGSize targetSize) {
-    UIImage *tiny1 = MakeAspectFillImage(src, CGSizeMake(24, 32));
-    UIImage *tiny2 = MakeAspectFillImage(tiny1, CGSizeMake(54, 72));
+    CGFloat padW = targetSize.width * 1.25;
+    CGFloat padH = targetSize.height * 1.25;
+    UIImage *expanded = MakeAspectFillImage(src, CGSizeMake(padW, padH));
+
+    UIImage *blurred = nil;
+    static dispatch_once_t ciOnce;
+    dispatch_once(&ciOnce, ^{
+        dlopen("/System/Library/Frameworks/CoreImage.framework/CoreImage", RTLD_LAZY);
+    });
+    Class ciImageCls = NSClassFromString(@"CIImage");
+    Class ciFilterCls = NSClassFromString(@"CIFilter");
+    Class ciContextCls = NSClassFromString(@"CIContext");
+
+    if (ciImageCls && ciFilterCls && ciContextCls && expanded.CGImage) {
+        id ciInput = ((id (*)(id, SEL, CGImageRef))objc_msgSend)((id)ciImageCls, NSSelectorFromString(@"imageWithCGImage:"), expanded.CGImage);
+        id filter = ((id (*)(id, SEL, NSString *))objc_msgSend)((id)ciFilterCls, NSSelectorFromString(@"filterWithName:"), @"CIGaussianBlur");
+        if (ciInput && filter) {
+            [filter setValue:ciInput forKey:@"inputImage"];
+            [filter setValue:@(32.0) forKey:@"inputRadius"];
+            id ciOutput = [filter valueForKey:@"outputImage"];
+            id ctx = ((id (*)(id, SEL, id))objc_msgSend)((id)ciContextCls, NSSelectorFromString(@"contextWithOptions:"), nil);
+            if (ciOutput && ctx) {
+                CGRect cropRect = CGRectMake((padW - targetSize.width) * 0.5,
+                                             (padH - targetSize.height) * 0.5,
+                                             targetSize.width,
+                                             targetSize.height);
+                CGImageRef cgOut = ((CGImageRef (*)(id, SEL, id, CGRect))objc_msgSend)(ctx, NSSelectorFromString(@"createCGImage:fromRect:"), ciOutput, cropRect);
+                if (cgOut) {
+                    blurred = [UIImage imageWithCGImage:cgOut];
+                    CGImageRelease(cgOut);
+                }
+            }
+        }
+    }
+
+    if (!blurred) {
+        blurred = MakeAspectFillImage(src, targetSize);
+    }
 
     UIGraphicsBeginImageContextWithOptions(targetSize, YES, 1.0);
-    [tiny2 drawInRect:CGRectMake(0, 0, targetSize.width, targetSize.height)];
-    [[UIColor colorWithWhite:0.0 alpha:0.35] setFill];
+    [blurred drawInRect:CGRectMake(0, 0, targetSize.width, targetSize.height)];
+    [[UIColor colorWithWhite:0.0 alpha:0.28] setFill];
     UIRectFillUsingBlendMode(CGRectMake(0, 0, targetSize.width, targetSize.height), kCGBlendModeNormal);
     UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
@@ -726,7 +762,6 @@ static UIImage *MakeVinylDiscImage(UIImage *src, CGFloat size) {
     UIGraphicsBeginImageContextWithOptions(CGSizeMake(size, size), NO, 1.0);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
 
-    // 圆形封面裁切
     CGRect discRect = CGRectMake(6, 6, size - 12, size - 12);
     CGContextSaveGState(ctx);
     CGContextAddEllipseInRect(ctx, discRect);
@@ -739,19 +774,16 @@ static UIImage *MakeVinylDiscImage(UIImage *src, CGFloat size) {
     CGFloat drawH = imgH * fillScale;
     [src drawInRect:CGRectMake(CGRectGetMidX(discRect) - drawW * 0.5, CGRectGetMidY(discRect) - drawH * 0.5, drawW, drawH)];
 
-    // 细腻唱片微纹环
     [[UIColor colorWithWhite:1.0 alpha:0.10] setStroke];
     CGContextSetLineWidth(ctx, 1.0);
     CGContextStrokeEllipseInRect(ctx, CGRectInset(discRect, 14, 14));
     CGContextStrokeEllipseInRect(ctx, CGRectInset(discRect, 34, 34));
     CGContextRestoreGState(ctx);
 
-    // 外圈高光边框
     [[UIColor colorWithWhite:1.0 alpha:0.28] setStroke];
     CGContextSetLineWidth(ctx, 2.0);
     CGContextStrokeEllipseInRect(ctx, discRect);
 
-    // 中心黑胶孔
     CGFloat holeSize = 36.0;
     CGRect holeRect = CGRectMake((size - holeSize) * 0.5, (size - holeSize) * 0.5, holeSize, holeSize);
     [[UIColor colorWithWhite:0.08 alpha:0.88] setFill];
@@ -874,7 +906,6 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
     if (![writer startWriting]) return NO;
     [writer startSessionAtSourceTime:kCMTimeZero];
 
-    // 按选定动效预渲染素材
     UIImage *fullCoverImg = nil;
     UIImage *backdropImg = nil;
     UIImage *vinylImg = nil;
@@ -948,7 +979,7 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
                     CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), backdropImg.CGImage);
                     CGContextSaveGState(ctx);
                     CGContextTranslateCTM(ctx, (CGFloat)width * 0.5, (CGFloat)height * 0.5);
-                    CGContextRotateCTM(ctx, -(CGFloat)(2.0 * M_PI * t)); // 6 秒整圈旋转，首尾无缝
+                    CGContextRotateCTM(ctx, -(CGFloat)(2.0 * M_PI * t));
                     CGFloat d = 410.0;
                     CGContextDrawImage(ctx, CGRectMake(-d * 0.5, -d * 0.5, d, d), vinylImg.CGImage);
                     CGContextRestoreGState(ctx);
@@ -969,15 +1000,12 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
                     CGRect drawRect = CGRectMake(((CGFloat)width - drawW) * 0.5, ((CGFloat)height - drawH) * 0.5, drawW, drawH);
                     CGContextDrawImage(ctx, drawRect, fullCoverImg.CGImage);
 
-                    if (shimmerGradient) {
-                        // t 在 0.0~0.75 期间从左下方扫到右上方，0.75~1.0 在画面外保证无缝衔接
-                        if (t < 0.75) {
-                            double p = t / 0.75;
-                            CGFloat offset = (CGFloat)(-450.0 + p * 1450.0);
-                            CGPoint startPt = CGPointMake(offset - 160.0, offset - 220.0);
-                            CGPoint endPt = CGPointMake(offset + 160.0, offset + 220.0);
-                            CGContextDrawLinearGradient(ctx, shimmerGradient, startPt, endPt, 0);
-                        }
+                    if (shimmerGradient && t < 0.75) {
+                        double p = t / 0.75;
+                        CGFloat offset = (CGFloat)(-450.0 + p * 1450.0);
+                        CGPoint startPt = CGPointMake(offset - 160.0, offset - 220.0);
+                        CGPoint endPt = CGPointMake(offset + 160.0, offset + 220.0);
+                        CGContextDrawLinearGradient(ctx, shimmerGradient, startPt, endPt, 0);
                     }
                 }
                 CGContextRelease(ctx);
@@ -1068,9 +1096,8 @@ static void InjectAnimatedArtworkIntoCenter(id animatedArtwork, NSUInteger expec
 static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSString *songKey, UIImage *staticCover, NSUInteger gen) {
     NSString *cacheKey = MD5Hex(songKey);
     NSString *officialMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_3x4.mp4", cacheKey]];
-    NSString *fxMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_v2_fx_3x4.mp4", cacheKey]];
+    NSString *fxMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_v3_fx_3x4.mp4", cacheKey]];
 
-    // 1. 优先命中官方动态封面本地缓存
     if ([[NSFileManager defaultManager] fileExistsAtPath:officialMp4Path]) {
         WriteLog(@"命中本地视频缓存");
         UIImage *preview = Extract3x4PreviewImage(officialMp4Path);
@@ -1085,11 +1112,9 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
         }
     }
 
-    // 2. 查询 Apple Music
     NSString *mp4Url = FetchAppleMusicMP4URL(songName, artistName);
     NSString *sourceName = @"Apple Music";
 
-    // 3. 回退网易云音乐
     if (mp4Url.length == 0) {
         mp4Url = FetchNetEaseDynamicCoverURL(songName, artistName);
         sourceName = @"网易云";
@@ -1122,7 +1147,6 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
         }
     }
 
-    // 4. 兜底：随机生成静态封面动态效果
     if (staticCover) {
         BOOL hasFx = [[NSFileManager defaultManager] fileExistsAtPath:fxMp4Path];
         if (hasFx) {
