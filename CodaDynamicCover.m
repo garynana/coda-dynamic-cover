@@ -12,6 +12,9 @@
 
 #pragma mark - 全局状态与缓存
 
+static const unsigned long long kMaxVideoCacheBytes = 200ULL * 1024ULL * 1024ULL;
+static const unsigned long long kTargetVideoCacheBytes = 150ULL * 1024ULL * 1024ULL;
+
 static NSMutableDictionary<NSString *, id> *gAnimatedArtworkCache = nil;
 static NSMutableSet<NSString *> *gInFlightSongs = nil;
 static NSString *gCapturedMusicU = nil;
@@ -20,6 +23,8 @@ static NSUInteger gPlaybackGeneration = 0;
 static NSDictionary *gLastNowPlayingInfo = nil;
 static dispatch_queue_t gWorkQueue = nil;
 static NSObject *gStateLock = nil;
+static NSTimeInterval gLastCacheCleanupTime = 0;
+static BOOL gCacheCleanupRunning = NO;
 
 #pragma mark - 日志与路径工具
 
@@ -75,6 +80,77 @@ static NSString *CacheDirectoryPath(void) {
     NSString *dir = [base stringByAppendingPathComponent:@"CodaDynamicCoverCache"];
     [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
     return dir;
+}
+
+static void TouchCacheFile(NSString *path) {
+    if (path.length == 0) return;
+    [[NSFileManager defaultManager] setAttributes:@{NSFileModificationDate: [NSDate date]} ofItemAtPath:path error:nil];
+}
+
+static void CleanupVideoCacheIfNeeded(BOOL force) {
+    NSTimeInterval now = [NSDate timeIntervalSinceReferenceDate];
+    @synchronized(gStateLock) {
+        if (gCacheCleanupRunning) return;
+        if (!force && (now - gLastCacheCleanupTime) < 30.0) return;
+        gCacheCleanupRunning = YES;
+        gLastCacheCleanupTime = now;
+    }
+
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_BACKGROUND, 0), ^{
+        @try {
+            NSString *dir = CacheDirectoryPath();
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:dir error:nil];
+
+            NSMutableArray<NSDictionary *> *files = [NSMutableArray array];
+            unsigned long long totalBytes = 0;
+
+            for (NSString *name in names) {
+                if (![name hasSuffix:@".mp4"] || [name containsString:@".tmp."]) continue;
+                NSString *fullPath = [dir stringByAppendingPathComponent:name];
+                NSDictionary *attrs = [fm attributesOfItemAtPath:fullPath error:nil];
+                if (!attrs) continue;
+                unsigned long long size = [attrs[NSFileSize] unsignedLongLongValue];
+                NSDate *modDate = attrs[NSFileModificationDate] ?: [NSDate distantPast];
+                totalBytes += size;
+                [files addObject:@{
+                    @"path": fullPath,
+                    @"size": @(size),
+                    @"date": modDate
+                }];
+            }
+
+            if (totalBytes > kMaxVideoCacheBytes) {
+                [files sortUsingComparator:^NSComparisonResult(NSDictionary *a, NSDictionary *b) {
+                    return [(NSDate *)a[@"date"] compare:(NSDate *)b[@"date"]];
+                }];
+
+                NSUInteger removedCount = 0;
+                unsigned long long freedBytes = 0;
+                for (NSDictionary *entry in files) {
+                    if (totalBytes <= kTargetVideoCacheBytes) break;
+                    NSString *p = entry[@"path"];
+                    unsigned long long sz = [entry[@"size"] unsignedLongLongValue];
+                    if ([fm removeItemAtPath:p error:nil]) {
+                        totalBytes -= sz;
+                        freedBytes += sz;
+                        removedCount++;
+                    }
+                }
+
+                if (removedCount > 0) {
+                    WriteLog(@"视频缓存清理完成: 删除 %lu 个旧文件, 释放 %.1f MB (当前剩余 %.1f MB)",
+                             (unsigned long)removedCount,
+                             (double)freedBytes / (1024.0 * 1024.0),
+                             (double)totalBytes / (1024.0 * 1024.0));
+                }
+            }
+        } @catch (__unused NSException *e) {}
+
+        @synchronized(gStateLock) {
+            gCacheCleanupRunning = NO;
+        }
+    });
 }
 
 static NSString *MD5Hex(NSString *input) {
@@ -693,7 +769,6 @@ static BOOL EnsureVideo3x4Sync(NSString *rawPath, NSString *outPath) {
     return NO;
 }
 
-// 预渲染：铺满目标尺寸的高清底图
 static UIImage *MakeAspectFillImage(UIImage *src, CGSize targetSize) {
     UIGraphicsBeginImageContextWithOptions(targetSize, YES, 1.0);
     CGFloat imgW = MAX(src.size.width, 1.0);
@@ -707,7 +782,6 @@ static UIImage *MakeAspectFillImage(UIImage *src, CGSize targetSize) {
     return out;
 }
 
-// 预渲染：真正丝滑的 CIGaussianBlur 高斯模糊暗底（动态加载 CoreImage，零编译链接依赖）
 static UIImage *MakeBlurredBackdropImage(UIImage *src, CGSize targetSize) {
     CGFloat padW = targetSize.width * 1.25;
     CGFloat padH = targetSize.height * 1.25;
@@ -757,7 +831,6 @@ static UIImage *MakeBlurredBackdropImage(UIImage *src, CGSize targetSize) {
     return out;
 }
 
-// 预渲染：黑胶唱片圆形封面（带外圈唱片边、细纹路与中心小圆孔）
 static UIImage *MakeVinylDiscImage(UIImage *src, CGFloat size) {
     UIGraphicsBeginImageContextWithOptions(CGSizeMake(size, size), NO, 1.0);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
@@ -797,7 +870,6 @@ static UIImage *MakeVinylDiscImage(UIImage *src, CGFloat size) {
     return out;
 }
 
-// 预渲染：带柔和阴影与圆角的悬浮卡片
 static UIImage *MakeFloatingCardImage(UIImage *src, CGFloat cardSize, CGFloat canvasSize) {
     UIGraphicsBeginImageContextWithOptions(CGSizeMake(canvasSize, canvasSize), NO, 1.0);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
@@ -1100,6 +1172,7 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
 
     if ([[NSFileManager defaultManager] fileExistsAtPath:officialMp4Path]) {
         WriteLog(@"命中本地视频缓存");
+        TouchCacheFile(officialMp4Path);
         UIImage *preview = Extract3x4PreviewImage(officialMp4Path);
         id animated = BuildAnimatedArtworkWithFile(officialMp4Path, preview);
         if (animated) {
@@ -1131,6 +1204,8 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
             [[NSFileManager defaultManager] removeItemAtPath:rawPath error:nil];
 
             if (ok) {
+                TouchCacheFile(officialMp4Path);
+                CleanupVideoCacheIfNeeded(NO);
                 UIImage *preview = Extract3x4PreviewImage(officialMp4Path);
                 id animated = BuildAnimatedArtworkWithFile(officialMp4Path, preview);
                 if (animated) {
@@ -1151,8 +1226,13 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
         BOOL hasFx = [[NSFileManager defaultManager] fileExistsAtPath:fxMp4Path];
         if (hasFx) {
             WriteLog(@"命中本地随机动效缓存");
+            TouchCacheFile(fxMp4Path);
         } else {
             hasFx = GenerateRandomDynamicVideoSync(staticCover, fxMp4Path);
+            if (hasFx) {
+                TouchCacheFile(fxMp4Path);
+                CleanupVideoCacheIfNeeded(NO);
+            }
         }
         if (hasFx) {
             UIImage *preview = Extract3x4PreviewImage(fxMp4Path);
@@ -1264,5 +1344,6 @@ static void CodaDynamicCoverInit(void) {
         orig_setAllHTTPHeaderFields = method_setImplementation(m3, (IMP)hooked_setAllHTTPHeaderFields);
     }
 
-    WriteLog(@"=== 插件初始化成功 (Apple Music + 网易云 + 4种随机动效兜底) ===");
+    WriteLog(@"=== 插件初始化成功 (Apple Music + 网易云 + 4种随机动效 + 200MB自动清理) ===");
+    CleanupVideoCacheIfNeeded(YES);
 }
