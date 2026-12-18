@@ -254,13 +254,49 @@ static void hooked_setAllHTTPHeaderFields(id self, SEL _cmd, NSDictionary<NSStri
 
 #pragma mark - 同步网络辅助
 
+@interface CodaRedirectGuardDelegate : NSObject <NSURLSessionTaskDelegate>
+@end
+
+@implementation CodaRedirectGuardDelegate
+- (void)URLSession:(NSURLSession *)session
+              task:(NSURLSessionTask *)task
+willPerformHTTPRedirection:(NSHTTPURLResponse *)response
+        newRequest:(NSURLRequest *)request
+ completionHandler:(void (^)(NSURLRequest * _Nullable))completionHandler {
+    NSString *scheme = request.URL.scheme.lowercaseString ?: @"";
+    if (![scheme isEqualToString:@"http"] && ![scheme isEqualToString:@"https"]) {
+        WriteLog(@"[HTTP] 拦截非网页重定向: %@ (来源: %@)",
+                 request.URL.absoluteString ?: @"nil",
+                 task.originalRequest.URL.host ?: @"unknown");
+        if (completionHandler) completionHandler(nil);
+        return;
+    }
+    if (completionHandler) completionHandler(request);
+}
+@end
+
+static NSURLSession *CodaCleanSession(void) {
+    static NSURLSession *session = nil;
+    static CodaRedirectGuardDelegate *delegate = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+        config.protocolClasses = @[];
+        config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+        config.URLCache = nil;
+        delegate = [[CodaRedirectGuardDelegate alloc] init];
+        session = [NSURLSession sessionWithConfiguration:config delegate:delegate delegateQueue:nil];
+    });
+    return session;
+}
+
 static NSData *SyncHTTPGetURL(NSURL *url, NSDictionary<NSString *, NSString *> *headers, NSTimeInterval timeout, NSInteger *outStatus, NSError **outError) {
     if (!url) {
         if (outError) *outError = [NSError errorWithDomain:@"CodaCover" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"nil NSURL"}];
         return nil;
     }
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:timeout];
-    [req setValue:@"Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Mobile/15E148 Safari/604.1" forHTTPHeaderField:@"User-Agent"];
+    [req setValue:@"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15" forHTTPHeaderField:@"User-Agent"];
     for (NSString *k in headers) {
         [req setValue:headers[k] forHTTPHeaderField:k];
     }
@@ -269,7 +305,7 @@ static NSData *SyncHTTPGetURL(NSURL *url, NSDictionary<NSString *, NSString *> *
     __block NSInteger status = 0;
     __block NSError *resErr = nil;
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+    [[CodaCleanSession() dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
         resData = data;
         if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
             status = ((NSHTTPURLResponse *)response).statusCode;
@@ -576,7 +612,7 @@ static NSString *FetchAppleMusicMP4URL(NSString *songName, NSString *artistName,
 
         NSInteger status = 0;
         NSError *err = nil;
-        NSData *data = SyncHTTPGetURL(reqURL, nil, 8.0, &status, &err);
+        NSData *data = SyncHTTPGetURL(reqURL, @{@"Accept": @"application/json"}, 8.0, &status, &err);
         lastStatus = status;
         if (err) lastErr = err;
         if (status != 200 || data.length == 0) continue;
@@ -1498,6 +1534,6 @@ static void CodaDynamicCoverInit(void) {
         orig_setAllHTTPHeaderFields = method_setImplementation(m3, (IMP)hooked_setAllHTTPHeaderFields);
     }
 
-    WriteLog(@"=== 插件初始化成功 (Apple Music 增强搜索 + 网易云 + 7种随机动效 + 200MB自动清理) ===");
+    WriteLog(@"=== 插件初始化成功 (Apple Music 独立防跳转会话 + 网易云 + 7种随机动效 + 200MB自动清理) ===");
     CleanupVideoCacheIfNeeded(YES);
 }
