@@ -17,6 +17,7 @@ static const unsigned long long kTargetVideoCacheBytes = 150ULL * 1024ULL * 1024
 
 static NSMutableDictionary<NSString *, id> *gAnimatedArtworkCache = nil;
 static NSMutableSet<NSString *> *gInFlightSongs = nil;
+static NSMutableSet<NSString *> *gNoOfficialVideoSongs = nil;
 static NSString *gCapturedMusicU = nil;
 static NSString *gLastObservedSongKey = nil;
 static NSUInteger gPlaybackGeneration = 0;
@@ -195,6 +196,7 @@ static void TryExtractMusicUFromCookieString(NSString *cookieStr, NSString *sour
                 }
             }
             [gAnimatedArtworkCache removeObjectsForKeys:keysToRemove];
+            [gNoOfficialVideoSongs removeAllObjects];
         }
     }
     if (changed) {
@@ -319,6 +321,30 @@ static NSString *NormalizeForMatch(NSString *s) {
     return out;
 }
 
+static NSString *CleanTitleForSearch(NSString *s) {
+    if (![s isKindOfClass:[NSString class]] || s.length == 0) return @"";
+    NSString *result = s;
+    NSRegularExpression *rx = [NSRegularExpression regularExpressionWithPattern:@"\\s*[\\(\\[（【][^\\)\\]）】]*[\\)\\]）】]" options:0 error:nil];
+    if (rx) {
+        result = [rx stringByReplacingMatchesInString:result options:0 range:NSMakeRange(0, result.length) withTemplate:@""];
+    }
+    result = [result stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    return result.length > 0 ? result : s;
+}
+
+static NSString *PrimaryArtistName(NSString *s) {
+    if (![s isKindOfClass:[NSString class]] || s.length == 0) return @"";
+    NSString *result = s;
+    NSArray<NSString *> *seps = @[@"/", @"、", @",", @" feat.", @" ft.", @" & "];
+    for (NSString *sep in seps) {
+        NSRange r = [result rangeOfString:sep options:NSCaseInsensitiveSearch];
+        if (r.location != NSNotFound && r.location > 0) {
+            result = [result substringToIndex:r.location];
+        }
+    }
+    return [result stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
 static NSString *FindM3U8Recursively(id obj, BOOL preferTall) {
     if (!obj) return nil;
     if ([obj isKindOfClass:[NSString class]]) {
@@ -366,7 +392,7 @@ static NSString *CleanAppleAlbumURL(NSString *rawUrl) {
     return comp.string ?: rawUrl;
 }
 
-static NSString *FetchM3U8ViaM8tec(NSString *cleanAlbumUrl) {
+static NSString *FetchM3U8ViaM8tecURL(NSString *cleanAlbumUrl) {
     if (cleanAlbumUrl.length == 0) return nil;
     NSURLComponents *comp = [NSURLComponents componentsWithString:@"https://artwork.m8tec.top/api/v1/artwork/url"];
     comp.queryItems = @[[NSURLQueryItem queryItemWithName:@"url" value:cleanAlbumUrl]];
@@ -375,6 +401,36 @@ static NSString *FetchM3U8ViaM8tec(NSString *cleanAlbumUrl) {
     NSInteger status = 0;
     NSData *data = SyncHTTPGet(comp.URL.absoluteString, nil, 8.0, &status, nil);
     if (status != 200 || data.length == 0) return nil;
+
+    @try {
+        id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        if (!json) return nil;
+        NSString *tall = FindM3U8Recursively(json, YES);
+        if (tall.length > 0) return tall;
+        return FindM3U8Recursively(json, NO);
+    } @catch (__unused NSException *e) {
+        return nil;
+    }
+}
+
+static NSString *FetchM3U8ViaM8tecSearch(NSString *artist, NSString *album) {
+    if (album.length == 0) return nil;
+    NSURLComponents *comp = [NSURLComponents componentsWithString:@"https://artwork.m8tec.top/api/v1/artwork/search"];
+    NSMutableArray<NSURLQueryItem *> *items = [NSMutableArray array];
+    if (artist.length > 0) {
+        [items addObject:[NSURLQueryItem queryItemWithName:@"artist" value:artist]];
+    }
+    [items addObject:[NSURLQueryItem queryItemWithName:@"album" value:album]];
+    comp.queryItems = items;
+    if (!comp.URL) return nil;
+
+    NSInteger status = 0;
+    NSError *err = nil;
+    NSData *data = SyncHTTPGet(comp.URL.absoluteString, nil, 8.0, &status, &err);
+    if (status != 200 || data.length == 0) {
+        WriteLog(@"[AMSearch] m8tec search status=%ld err=%@", (long)status, err.localizedDescription ?: @"none");
+        return nil;
+    }
 
     @try {
         id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
@@ -473,17 +529,24 @@ static NSString *ResolveSingleMP4FromMasterM3U8(NSString *m3u8Url) {
     return nil;
 }
 
-static NSString *FetchAppleMusicMP4URL(NSString *songName, NSString *artistName) {
-    NSString *term = [NSString stringWithFormat:@"%@ %@", songName ?: @"", artistName ?: @""];
+static NSString *FetchAppleMusicMP4URL(NSString *songName, NSString *artistName, NSString *albumName) {
+    NSString *cleanSong = CleanTitleForSearch(songName);
+    NSString *mainArtist = PrimaryArtistName(artistName);
+    NSString *cleanAlbum = CleanTitleForSearch(albumName);
+
+    NSString *term = [NSString stringWithFormat:@"%@ %@", cleanSong ?: @"", mainArtist ?: @""];
     term = [term stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (term.length == 0) return nil;
 
-    NSArray<NSString *> *countries = @[@"us", @"cn"];
+    NSArray<NSString *> *countries = @[@"us", @"cn", @"hk"];
     NSMutableArray<NSString *> *candidateAlbums = [NSMutableArray array];
     NSMutableSet<NSString *> *seenAlbumIds = [NSMutableSet set];
 
-    NSString *normSong = NormalizeForMatch(songName);
-    NSString *normArtist = NormalizeForMatch(artistName);
+    NSString *normSong = NormalizeForMatch(cleanSong);
+    NSString *normArtist = NormalizeForMatch(mainArtist);
+    NSString *normAlbum = NormalizeForMatch(cleanAlbum);
+    NSInteger lastStatus = 0;
+    NSUInteger totalResults = 0;
 
     for (NSString *country in countries) {
         NSURLComponents *comp = [NSURLComponents componentsWithString:@"https://itunes.apple.com/search"];
@@ -492,32 +555,39 @@ static NSString *FetchAppleMusicMP4URL(NSString *songName, NSString *artistName)
             [NSURLQueryItem queryItemWithName:@"media" value:@"music"],
             [NSURLQueryItem queryItemWithName:@"entity" value:@"song"],
             [NSURLQueryItem queryItemWithName:@"country" value:country],
-            [NSURLQueryItem queryItemWithName:@"limit" value:@"15"]
+            [NSURLQueryItem queryItemWithName:@"limit" value:@"20"]
         ];
         if (!comp.URL) continue;
 
         NSInteger status = 0;
         NSData *data = SyncHTTPGet(comp.URL.absoluteString, nil, 8.0, &status, nil);
+        lastStatus = status;
         if (status != 200 || data.length == 0) continue;
 
         @try {
             NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
             NSArray *results = [json isKindOfClass:[NSDictionary class]] ? json[@"results"] : nil;
             if (![results isKindOfClass:[NSArray class]]) continue;
+            totalResults += results.count;
 
             for (NSDictionary *item in results) {
                 if (![item isKindOfClass:[NSDictionary class]]) continue;
                 NSString *trackName = [item[@"trackName"] isKindOfClass:[NSString class]] ? item[@"trackName"] : @"";
                 NSString *artName = [item[@"artistName"] isKindOfClass:[NSString class]] ? item[@"artistName"] : @"";
+                NSString *colName = [item[@"collectionName"] isKindOfClass:[NSString class]] ? item[@"collectionName"] : @"";
                 NSString *colUrl = [item[@"collectionViewUrl"] isKindOfClass:[NSString class]] ? item[@"collectionViewUrl"] : nil;
                 NSString *colId = item[@"collectionId"] ? [NSString stringWithFormat:@"%@", item[@"collectionId"]] : nil;
                 if (!colUrl || !colId) continue;
 
                 NSString *nTrack = NormalizeForMatch(trackName);
                 NSString *nArt = NormalizeForMatch(artName);
-                BOOL trackMatch = (normSong.length == 0 || [nTrack containsString:normSong] || [normSong containsString:nTrack]);
+                NSString *nCol = NormalizeForMatch(colName);
+
+                BOOL trackMatch = (normSong.length > 0 && ([nTrack containsString:normSong] || [normSong containsString:nTrack]));
                 BOOL artistMatch = (normArtist.length == 0 || [nArt containsString:normArtist] || [normArtist containsString:nArt]);
-                if (!trackMatch || !artistMatch) continue;
+                BOOL albumMatch = (normAlbum.length > 0 && ([nCol containsString:normAlbum] || [normAlbum containsString:nCol]));
+
+                if (!(trackMatch && artistMatch) && !(albumMatch && (trackMatch || artistMatch))) continue;
 
                 if (![seenAlbumIds containsObject:colId]) {
                     [seenAlbumIds addObject:colId];
@@ -528,10 +598,15 @@ static NSString *FetchAppleMusicMP4URL(NSString *songName, NSString *artistName)
         } @catch (__unused NSException *e) {}
     }
 
-    NSUInteger limit = MIN(candidateAlbums.count, (NSUInteger)5);
+    if (candidateAlbums.count == 0) {
+        WriteLog(@"[AMSearch] status=%ld, 原始结果=%lu, 过滤后=0 (term=%@, album=%@)",
+                 (long)lastStatus, (unsigned long)totalResults, term, cleanAlbum ?: @"");
+    }
+
+    NSUInteger limit = MIN(candidateAlbums.count, (NSUInteger)6);
     for (NSUInteger i = 0; i < limit; i++) {
         NSString *albumUrl = candidateAlbums[i];
-        NSString *m3u8 = FetchM3U8ViaM8tec(albumUrl);
+        NSString *m3u8 = FetchM3U8ViaM8tecURL(albumUrl);
         if (m3u8.length == 0) {
             m3u8 = FetchM3U8FromAppleWebHTML(albumUrl);
         }
@@ -542,6 +617,25 @@ static NSString *FetchAppleMusicMP4URL(NSString *songName, NSString *artistName)
                 WriteLog(@"解析到 Apple Music MP4 地址");
                 return mp4;
             }
+        }
+    }
+
+    NSString *searchM3u8 = nil;
+    if (cleanAlbum.length > 0) {
+        searchM3u8 = FetchM3U8ViaM8tecSearch(mainArtist, cleanAlbum);
+        if (searchM3u8.length == 0) {
+            searchM3u8 = FetchM3U8ViaM8tecSearch(@"", cleanAlbum);
+        }
+    }
+    if (searchM3u8.length == 0 && cleanSong.length > 0) {
+        searchM3u8 = FetchM3U8ViaM8tecSearch(mainArtist, cleanSong);
+    }
+    if (searchM3u8.length > 0) {
+        WriteLog(@"找到 Apple Music 动态封面 (m8tec 搜索直 hit)");
+        NSString *mp4 = ResolveSingleMP4FromMasterM3U8(searchM3u8);
+        if (mp4.length > 0) {
+            WriteLog(@"解析到 Apple Music MP4 地址");
+            return mp4;
         }
     }
 
@@ -663,7 +757,7 @@ static NSString *FetchNetEaseDynamicCoverURL(NSString *songName, NSString *artis
     }
 }
 
-#pragma mark - 视频 3:4 适配、首帧提取与多风格随机动态合成
+#pragma mark - 视频 3:4 适配、首帧提取与 7 种随机动效合成
 
 static UIImage *Extract3x4PreviewImage(NSString *mp4Path) {
     if (mp4Path.length > 0 && [[NSFileManager defaultManager] fileExistsAtPath:mp4Path]) {
@@ -831,45 +925,6 @@ static UIImage *MakeBlurredBackdropImage(UIImage *src, CGSize targetSize) {
     return out;
 }
 
-static UIImage *MakeVinylDiscImage(UIImage *src, CGFloat size) {
-    UIGraphicsBeginImageContextWithOptions(CGSizeMake(size, size), NO, 1.0);
-    CGContextRef ctx = UIGraphicsGetCurrentContext();
-
-    CGRect discRect = CGRectMake(6, 6, size - 12, size - 12);
-    CGContextSaveGState(ctx);
-    CGContextAddEllipseInRect(ctx, discRect);
-    CGContextClip(ctx);
-
-    CGFloat imgW = MAX(src.size.width, 1.0);
-    CGFloat imgH = MAX(src.size.height, 1.0);
-    CGFloat fillScale = MAX(discRect.size.width / imgW, discRect.size.height / imgH);
-    CGFloat drawW = imgW * fillScale;
-    CGFloat drawH = imgH * fillScale;
-    [src drawInRect:CGRectMake(CGRectGetMidX(discRect) - drawW * 0.5, CGRectGetMidY(discRect) - drawH * 0.5, drawW, drawH)];
-
-    [[UIColor colorWithWhite:1.0 alpha:0.10] setStroke];
-    CGContextSetLineWidth(ctx, 1.0);
-    CGContextStrokeEllipseInRect(ctx, CGRectInset(discRect, 14, 14));
-    CGContextStrokeEllipseInRect(ctx, CGRectInset(discRect, 34, 34));
-    CGContextRestoreGState(ctx);
-
-    [[UIColor colorWithWhite:1.0 alpha:0.28] setStroke];
-    CGContextSetLineWidth(ctx, 2.0);
-    CGContextStrokeEllipseInRect(ctx, discRect);
-
-    CGFloat holeSize = 36.0;
-    CGRect holeRect = CGRectMake((size - holeSize) * 0.5, (size - holeSize) * 0.5, holeSize, holeSize);
-    [[UIColor colorWithWhite:0.08 alpha:0.88] setFill];
-    CGContextFillEllipseInRect(ctx, holeRect);
-    [[UIColor colorWithWhite:1.0 alpha:0.35] setStroke];
-    CGContextSetLineWidth(ctx, 1.5);
-    CGContextStrokeEllipseInRect(ctx, holeRect);
-
-    UIImage *out = UIGraphicsGetImageFromCurrentImageContext();
-    UIGraphicsEndImageContext();
-    return out;
-}
-
 static UIImage *MakeFloatingCardImage(UIImage *src, CGFloat cardSize, CGFloat canvasSize) {
     UIGraphicsBeginImageContextWithOptions(CGSizeMake(canvasSize, canvasSize), NO, 1.0);
     CGContextRef ctx = UIGraphicsGetCurrentContext();
@@ -905,9 +960,12 @@ static UIImage *MakeFloatingCardImage(UIImage *src, CGFloat cardSize, CGFloat ca
 
 typedef NS_ENUM(NSInteger, CodaDynamicStyle) {
     CodaDynamicStyleBreathing = 0,
-    CodaDynamicStyleVinylSpin = 1,
+    CodaDynamicStylePendulumCard = 1,
     CodaDynamicStyleFloatingCard = 2,
-    CodaDynamicStyleShimmerSweep = 3
+    CodaDynamicStyleShimmerSweep = 3,
+    CodaDynamicStyleHaloPulse = 4,
+    CodaDynamicStylePanoramicPan = 5,
+    CodaDynamicStyleCinemaVignette = 6
 };
 
 static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPath) {
@@ -938,10 +996,18 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
     const NSInteger width = 540;
     const NSInteger height = 720;
     const NSInteger fps = 30;
-    const NSInteger totalFrames = 180; // 6 秒无缝循环
+    const NSInteger totalFrames = 180;
 
-    CodaDynamicStyle style = (CodaDynamicStyle)arc4random_uniform(4);
-    NSArray<NSString *> *styleNames = @[@"呼吸缩放", @"黑胶旋转", @"悬浮卡片", @"极光流光"];
+    CodaDynamicStyle style = (CodaDynamicStyle)arc4random_uniform(7);
+    NSArray<NSString *> *styleNames = @[
+        @"呼吸缩放",
+        @"微倾摇摆",
+        @"悬浮卡片",
+        @"极光流光",
+        @"柔光光晕",
+        @"全景平移",
+        @"胶片暗角"
+    ];
     NSString *styleName = styleNames[(NSUInteger)style];
 
     NSString *tmpOut = [outPath stringByAppendingString:@".fx.tmp.mp4"];
@@ -980,15 +1046,14 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
 
     UIImage *fullCoverImg = nil;
     UIImage *backdropImg = nil;
-    UIImage *vinylImg = nil;
     UIImage *cardImg = nil;
 
-    if (style == CodaDynamicStyleBreathing || style == CodaDynamicStyleShimmerSweep) {
+    if (style == CodaDynamicStyleBreathing ||
+        style == CodaDynamicStyleShimmerSweep ||
+        style == CodaDynamicStylePanoramicPan ||
+        style == CodaDynamicStyleCinemaVignette) {
         fullCoverImg = MakeAspectFillImage(coverImage, CGSizeMake(width, height));
-    } else if (style == CodaDynamicStyleVinylSpin) {
-        backdropImg = MakeBlurredBackdropImage(coverImage, CGSizeMake(width, height));
-        vinylImg = MakeVinylDiscImage(coverImage, 410.0);
-    } else if (style == CodaDynamicStyleFloatingCard) {
+    } else {
         backdropImg = MakeBlurredBackdropImage(coverImage, CGSizeMake(width, height));
         cardImg = MakeFloatingCardImage(coverImage, 400.0, 480.0);
     }
@@ -997,6 +1062,9 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
     CGBitmapInfo bitmapInfo = kCGBitmapByteOrder32Little | kCGImageAlphaPremultipliedFirst;
 
     CGGradientRef shimmerGradient = NULL;
+    CGGradientRef haloGradient = NULL;
+    CGGradientRef vignetteGradient = NULL;
+
     if (style == CodaDynamicStyleShimmerSweep) {
         NSArray *colors = @[
             (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor,
@@ -1005,8 +1073,25 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
         ];
         CGFloat locs[] = {0.0, 0.5, 1.0};
         shimmerGradient = CGGradientCreateWithColors(colorSpace, (__bridge CFArrayRef)colors, locs);
+    } else if (style == CodaDynamicStyleHaloPulse) {
+        NSArray *colors = @[
+            (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.42].CGColor,
+            (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.14].CGColor,
+            (__bridge id)[UIColor colorWithWhite:1.0 alpha:0.0].CGColor
+        ];
+        CGFloat locs[] = {0.0, 0.55, 1.0};
+        haloGradient = CGGradientCreateWithColors(colorSpace, (__bridge CFArrayRef)colors, locs);
+    } else if (style == CodaDynamicStyleCinemaVignette) {
+        NSArray *colors = @[
+            (__bridge id)[UIColor colorWithWhite:0.0 alpha:0.0].CGColor,
+            (__bridge id)[UIColor colorWithWhite:0.0 alpha:0.18].CGColor,
+            (__bridge id)[UIColor colorWithWhite:0.0 alpha:0.56].CGColor
+        ];
+        CGFloat locs[] = {0.0, 0.62, 1.0};
+        vignetteGradient = CGGradientCreateWithColors(colorSpace, (__bridge CFArrayRef)colors, locs);
     }
 
+    BOOL failed = NO;
     for (NSInteger i = 0; i < totalFrames; i++) {
         @autoreleasepool {
             int waitCount = 0;
@@ -1015,20 +1100,14 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
                 waitCount++;
             }
             if (!writerInput.readyForMoreMediaData) {
-                if (shimmerGradient) CGGradientRelease(shimmerGradient);
-                CGColorSpaceRelease(colorSpace);
-                [writer cancelWriting];
-                [[NSFileManager defaultManager] removeItemAtPath:tmpOut error:nil];
-                return NO;
+                failed = YES;
+                break;
             }
 
             CVPixelBufferRef pb = NULL;
             if (pPoolCreate(kCFAllocatorDefault, adaptor.pixelBufferPool, &pb) != 0 || !pb) {
-                if (shimmerGradient) CGGradientRelease(shimmerGradient);
-                CGColorSpaceRelease(colorSpace);
-                [writer cancelWriting];
-                [[NSFileManager defaultManager] removeItemAtPath:tmpOut error:nil];
-                return NO;
+                failed = YES;
+                break;
             }
 
             pLock(pb, 0);
@@ -1038,6 +1117,7 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
             if (ctx) {
                 double t = (double)i / (double)totalFrames;
                 double wave = 0.5 - 0.5 * cos(2.0 * M_PI * t);
+                CGPoint center = CGPointMake((CGFloat)width * 0.5, (CGFloat)height * 0.5);
                 CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
 
                 if (style == CodaDynamicStyleBreathing && fullCoverImg.CGImage) {
@@ -1047,13 +1127,15 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
                     CGRect drawRect = CGRectMake(((CGFloat)width - drawW) * 0.5, ((CGFloat)height - drawH) * 0.5, drawW, drawH);
                     CGContextDrawImage(ctx, drawRect, fullCoverImg.CGImage);
 
-                } else if (style == CodaDynamicStyleVinylSpin && backdropImg.CGImage && vinylImg.CGImage) {
+                } else if (style == CodaDynamicStylePendulumCard && backdropImg.CGImage && cardImg.CGImage) {
                     CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), backdropImg.CGImage);
+                    CGFloat angle = (CGFloat)((2.5 * M_PI / 180.0) * sin(2.0 * M_PI * t));
+                    CGFloat dy = (CGFloat)(6.0 * sin(4.0 * M_PI * t));
+                    CGFloat cSize = 472.0;
                     CGContextSaveGState(ctx);
-                    CGContextTranslateCTM(ctx, (CGFloat)width * 0.5, (CGFloat)height * 0.5);
-                    CGContextRotateCTM(ctx, -(CGFloat)(2.0 * M_PI * t));
-                    CGFloat d = 410.0;
-                    CGContextDrawImage(ctx, CGRectMake(-d * 0.5, -d * 0.5, d, d), vinylImg.CGImage);
+                    CGContextTranslateCTM(ctx, center.x, center.y + dy);
+                    CGContextRotateCTM(ctx, angle);
+                    CGContextDrawImage(ctx, CGRectMake(-cSize * 0.5, -cSize * 0.5, cSize, cSize), cardImg.CGImage);
                     CGContextRestoreGState(ctx);
 
                 } else if (style == CodaDynamicStyleFloatingCard && backdropImg.CGImage && cardImg.CGImage) {
@@ -1079,6 +1161,39 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
                         CGPoint endPt = CGPointMake(offset + 160.0, offset + 220.0);
                         CGContextDrawLinearGradient(ctx, shimmerGradient, startPt, endPt, 0);
                     }
+
+                } else if (style == CodaDynamicStyleHaloPulse && backdropImg.CGImage && cardImg.CGImage) {
+                    CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), backdropImg.CGImage);
+                    if (haloGradient) {
+                        CGFloat glowRadius = 215.0 + 95.0 * (CGFloat)wave;
+                        CGContextDrawRadialGradient(ctx, haloGradient, center, 80.0, center, glowRadius, 0);
+                    }
+                    CGFloat scale = 1.0 + 0.03 * (CGFloat)wave;
+                    CGFloat cSize = 468.0 * scale;
+                    CGRect drawRect = CGRectMake(((CGFloat)width - cSize) * 0.5, ((CGFloat)height - cSize) * 0.5, cSize, cSize);
+                    CGContextDrawImage(ctx, drawRect, cardImg.CGImage);
+
+                } else if (style == CodaDynamicStylePanoramicPan && fullCoverImg.CGImage) {
+                    CGFloat scale = 1.14;
+                    CGFloat drawW = (CGFloat)width * scale;
+                    CGFloat drawH = (CGFloat)height * scale;
+                    CGFloat maxX = (drawW - (CGFloat)width) * 0.45;
+                    CGFloat maxY = (drawH - (CGFloat)height) * 0.42;
+                    CGFloat dx = (CGFloat)(maxX * sin(2.0 * M_PI * t));
+                    CGFloat dy = (CGFloat)(maxY * sin(4.0 * M_PI * t) * 0.65);
+                    CGRect drawRect = CGRectMake(((CGFloat)width - drawW) * 0.5 + dx, ((CGFloat)height - drawH) * 0.5 + dy, drawW, drawH);
+                    CGContextDrawImage(ctx, drawRect, fullCoverImg.CGImage);
+
+                } else if (style == CodaDynamicStyleCinemaVignette && fullCoverImg.CGImage) {
+                    CGFloat scale = 1.0 + 0.06 * (CGFloat)wave;
+                    CGFloat drawW = (CGFloat)width * scale;
+                    CGFloat drawH = (CGFloat)height * scale;
+                    CGRect drawRect = CGRectMake(((CGFloat)width - drawW) * 0.5, ((CGFloat)height - drawH) * 0.5, drawW, drawH);
+                    CGContextDrawImage(ctx, drawRect, fullCoverImg.CGImage);
+                    if (vignetteGradient) {
+                        CGFloat outerR = 440.0 + 55.0 * (CGFloat)(1.0 - wave);
+                        CGContextDrawRadialGradient(ctx, vignetteGradient, center, 150.0, center, outerR, kCGGradientDrawsAfterEndLocation);
+                    }
                 }
                 CGContextRelease(ctx);
             }
@@ -1088,17 +1203,23 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
             BOOL appended = [adaptor appendPixelBuffer:pb withPresentationTime:pts];
             pRelease(pb);
             if (!appended) {
-                if (shimmerGradient) CGGradientRelease(shimmerGradient);
-                CGColorSpaceRelease(colorSpace);
-                [writer cancelWriting];
-                [[NSFileManager defaultManager] removeItemAtPath:tmpOut error:nil];
-                return NO;
+                failed = YES;
+                break;
             }
         }
     }
 
     if (shimmerGradient) CGGradientRelease(shimmerGradient);
+    if (haloGradient) CGGradientRelease(haloGradient);
+    if (vignetteGradient) CGGradientRelease(vignetteGradient);
     CGColorSpaceRelease(colorSpace);
+
+    if (failed) {
+        [writer cancelWriting];
+        [[NSFileManager defaultManager] removeItemAtPath:tmpOut error:nil];
+        return NO;
+    }
+
     [writerInput markAsFinished];
 
     dispatch_semaphore_t sem = dispatch_semaphore_create(0);
@@ -1165,10 +1286,10 @@ static void InjectAnimatedArtworkIntoCenter(id animatedArtwork, NSUInteger expec
 
 #pragma mark - 主流程调度
 
-static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSString *songKey, UIImage *staticCover, NSUInteger gen) {
+static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSString *albumName, NSString *songKey, UIImage *staticCover, NSUInteger gen) {
     NSString *cacheKey = MD5Hex(songKey);
     NSString *officialMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_3x4.mp4", cacheKey]];
-    NSString *fxMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_v3_fx_3x4.mp4", cacheKey]];
+    NSString *fxMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_v4_fx_3x4.mp4", cacheKey]];
 
     if ([[NSFileManager defaultManager] fileExistsAtPath:officialMp4Path]) {
         WriteLog(@"命中本地视频缓存");
@@ -1185,40 +1306,51 @@ static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSStri
         }
     }
 
-    NSString *mp4Url = FetchAppleMusicMP4URL(songName, artistName);
-    NSString *sourceName = @"Apple Music";
-
-    if (mp4Url.length == 0) {
-        mp4Url = FetchNetEaseDynamicCoverURL(songName, artistName);
-        sourceName = @"网易云";
+    BOOL alreadyCheckedNoOfficial = NO;
+    @synchronized(gStateLock) {
+        alreadyCheckedNoOfficial = [gNoOfficialVideoSongs containsObject:songKey];
     }
 
-    if (mp4Url.length > 0) {
-        NSInteger status = 0;
-        NSData *videoData = SyncHTTPGet(mp4Url, nil, 25.0, &status, nil);
-        if (status == 200 && videoData.length > 1024) {
-            WriteLog(@"%@ 视频下载成功", sourceName);
-            NSString *rawPath = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_raw.mp4", cacheKey]];
-            [videoData writeToFile:rawPath atomically:YES];
-            BOOL ok = EnsureVideo3x4Sync(rawPath, officialMp4Path);
-            [[NSFileManager defaultManager] removeItemAtPath:rawPath error:nil];
+    if (!alreadyCheckedNoOfficial) {
+        NSString *mp4Url = FetchAppleMusicMP4URL(songName, artistName, albumName);
+        NSString *sourceName = @"Apple Music";
 
-            if (ok) {
-                TouchCacheFile(officialMp4Path);
-                CleanupVideoCacheIfNeeded(NO);
-                UIImage *preview = Extract3x4PreviewImage(officialMp4Path);
-                id animated = BuildAnimatedArtworkWithFile(officialMp4Path, preview);
-                if (animated) {
-                    @synchronized(gStateLock) {
-                        gAnimatedArtworkCache[songKey] = animated;
-                        [gInFlightSongs removeObject:songKey];
+        if (mp4Url.length == 0) {
+            mp4Url = FetchNetEaseDynamicCoverURL(songName, artistName);
+            sourceName = @"网易云";
+        }
+
+        if (mp4Url.length > 0) {
+            NSInteger status = 0;
+            NSData *videoData = SyncHTTPGet(mp4Url, nil, 25.0, &status, nil);
+            if (status == 200 && videoData.length > 1024) {
+                WriteLog(@"%@ 视频下载成功", sourceName);
+                NSString *rawPath = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_raw.mp4", cacheKey]];
+                [videoData writeToFile:rawPath atomically:YES];
+                BOOL ok = EnsureVideo3x4Sync(rawPath, officialMp4Path);
+                [[NSFileManager defaultManager] removeItemAtPath:rawPath error:nil];
+
+                if (ok) {
+                    TouchCacheFile(officialMp4Path);
+                    CleanupVideoCacheIfNeeded(NO);
+                    UIImage *preview = Extract3x4PreviewImage(officialMp4Path);
+                    id animated = BuildAnimatedArtworkWithFile(officialMp4Path, preview);
+                    if (animated) {
+                        @synchronized(gStateLock) {
+                            gAnimatedArtworkCache[songKey] = animated;
+                            [gInFlightSongs removeObject:songKey];
+                        }
+                        InjectAnimatedArtworkIntoCenter(animated, gen);
+                        return;
                     }
-                    InjectAnimatedArtworkIntoCenter(animated, gen);
-                    return;
                 }
+            } else {
+                WriteLog(@"%@ 视频下载失败 status=%ld len=%lu", sourceName, (long)status, (unsigned long)videoData.length);
             }
-        } else {
-            WriteLog(@"%@ 视频下载失败 status=%ld len=%lu", sourceName, (long)status, (unsigned long)videoData.length);
+        }
+
+        @synchronized(gStateLock) {
+            [gNoOfficialVideoSongs addObject:songKey];
         }
     }
 
@@ -1269,6 +1401,7 @@ static void hooked_setNowPlayingInfo(id self, SEL _cmd, NSDictionary *info) {
 
     NSString *title = [info[MPMediaItemPropertyTitle] isKindOfClass:[NSString class]] ? info[MPMediaItemPropertyTitle] : @"";
     NSString *artist = [info[MPMediaItemPropertyArtist] isKindOfClass:[NSString class]] ? info[MPMediaItemPropertyArtist] : @"";
+    NSString *album = [info[MPMediaItemPropertyAlbumTitle] isKindOfClass:[NSString class]] ? info[MPMediaItemPropertyAlbumTitle] : @"";
 
     NSString *songName = title;
     NSString *artistName = artist;
@@ -1315,7 +1448,7 @@ static void hooked_setNowPlayingInfo(id self, SEL _cmd, NSDictionary *info) {
         } @catch (__unused NSException *e) {}
 
         dispatch_async(gWorkQueue, ^{
-            ProcessCoverForSong(songName, artistName, songKey, staticCover, activeGen);
+            ProcessCoverForSong(songName, artistName, album, songKey, staticCover, activeGen);
         });
     }
 }
@@ -1326,6 +1459,7 @@ __attribute__((constructor))
 static void CodaDynamicCoverInit(void) {
     gAnimatedArtworkCache = [NSMutableDictionary dictionary];
     gInFlightSongs = [NSMutableSet set];
+    gNoOfficialVideoSongs = [NSMutableSet set];
     gStateLock = [[NSObject alloc] init];
     gWorkQueue = dispatch_queue_create("com.coda.dynamiccover.work", DISPATCH_QUEUE_SERIAL);
 
@@ -1344,6 +1478,6 @@ static void CodaDynamicCoverInit(void) {
         orig_setAllHTTPHeaderFields = method_setImplementation(m3, (IMP)hooked_setAllHTTPHeaderFields);
     }
 
-    WriteLog(@"=== 插件初始化成功 (Apple Music + 网易云 + 4种随机动效 + 200MB自动清理) ===");
+    WriteLog(@"=== 插件初始化成功 (Apple Music 增强搜索 + 网易云 + 7种随机动效 + 200MB自动清理) ===");
     CleanupVideoCacheIfNeeded(YES);
 }
