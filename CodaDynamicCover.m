@@ -414,21 +414,20 @@ static NSString *FetchM3U8ViaM8tecURL(NSString *cleanAlbumUrl) {
 }
 
 static NSString *FetchM3U8ViaM8tecSearch(NSString *artist, NSString *album) {
-    if (album.length == 0) return nil;
+    if (artist.length == 0 || album.length == 0) return nil;
     NSURLComponents *comp = [NSURLComponents componentsWithString:@"https://artwork.m8tec.top/api/v1/artwork/search"];
-    NSMutableArray<NSURLQueryItem *> *items = [NSMutableArray array];
-    if (artist.length > 0) {
-        [items addObject:[NSURLQueryItem queryItemWithName:@"artist" value:artist]];
-    }
-    [items addObject:[NSURLQueryItem queryItemWithName:@"album" value:album]];
-    comp.queryItems = items;
+    comp.queryItems = @[
+        [NSURLQueryItem queryItemWithName:@"artist" value:artist],
+        [NSURLQueryItem queryItemWithName:@"album" value:album]
+    ];
     if (!comp.URL) return nil;
 
     NSInteger status = 0;
     NSError *err = nil;
     NSData *data = SyncHTTPGet(comp.URL.absoluteString, nil, 8.0, &status, &err);
     if (status != 200 || data.length == 0) {
-        WriteLog(@"[AMSearch] m8tec search status=%ld err=%@", (long)status, err.localizedDescription ?: @"none");
+        WriteLog(@"[AMSearch] m8tec(%@ | %@) status=%ld err=%@",
+                 artist, album, (long)status, err.localizedDescription ?: @"none");
         return nil;
     }
 
@@ -546,6 +545,7 @@ static NSString *FetchAppleMusicMP4URL(NSString *songName, NSString *artistName,
     NSString *normArtist = NormalizeForMatch(mainArtist);
     NSString *normAlbum = NormalizeForMatch(cleanAlbum);
     NSInteger lastStatus = 0;
+    NSError *lastErr = nil;
     NSUInteger totalResults = 0;
 
     for (NSString *country in countries) {
@@ -560,8 +560,10 @@ static NSString *FetchAppleMusicMP4URL(NSString *songName, NSString *artistName,
         if (!comp.URL) continue;
 
         NSInteger status = 0;
-        NSData *data = SyncHTTPGet(comp.URL.absoluteString, nil, 8.0, &status, nil);
+        NSError *err = nil;
+        NSData *data = SyncHTTPGet(comp.URL.absoluteString, nil, 8.0, &status, &err);
         lastStatus = status;
+        if (err) lastErr = err;
         if (status != 200 || data.length == 0) continue;
 
         @try {
@@ -599,8 +601,8 @@ static NSString *FetchAppleMusicMP4URL(NSString *songName, NSString *artistName,
     }
 
     if (candidateAlbums.count == 0) {
-        WriteLog(@"[AMSearch] status=%ld, 原始结果=%lu, 过滤后=0 (term=%@, album=%@)",
-                 (long)lastStatus, (unsigned long)totalResults, term, cleanAlbum ?: @"");
+        WriteLog(@"[AMSearch] itunes status=%ld err=%@, 原始结果=%lu (term=%@, album=%@)",
+                 (long)lastStatus, lastErr.localizedDescription ?: @"none", (unsigned long)totalResults, term, cleanAlbum ?: @"");
     }
 
     NSUInteger limit = MIN(candidateAlbums.count, (NSUInteger)6);
@@ -620,14 +622,17 @@ static NSString *FetchAppleMusicMP4URL(NSString *songName, NSString *artistName,
         }
     }
 
+    // 兜底：通过 m8tec 搜索接口直接查询（支持原歌手、合辑 Various Artists、单曲名）
     NSString *searchM3u8 = nil;
     if (cleanAlbum.length > 0) {
-        searchM3u8 = FetchM3U8ViaM8tecSearch(mainArtist, cleanAlbum);
+        if (mainArtist.length > 0) {
+            searchM3u8 = FetchM3U8ViaM8tecSearch(mainArtist, cleanAlbum);
+        }
         if (searchM3u8.length == 0) {
-            searchM3u8 = FetchM3U8ViaM8tecSearch(@"", cleanAlbum);
+            searchM3u8 = FetchM3U8ViaM8tecSearch(@"Various Artists", cleanAlbum);
         }
     }
-    if (searchM3u8.length == 0 && cleanSong.length > 0) {
+    if (searchM3u8.length == 0 && mainArtist.length > 0 && cleanSong.length > 0) {
         searchM3u8 = FetchM3U8ViaM8tecSearch(mainArtist, cleanSong);
     }
     if (searchM3u8.length > 0) {
