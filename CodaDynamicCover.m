@@ -254,10 +254,9 @@ static void hooked_setAllHTTPHeaderFields(id self, SEL _cmd, NSDictionary<NSStri
 
 #pragma mark - 同步网络辅助
 
-static NSData *SyncHTTPGet(NSString *urlString, NSDictionary<NSString *, NSString *> *headers, NSTimeInterval timeout, NSInteger *outStatus, NSError **outError) {
-    NSURL *url = [NSURL URLWithString:urlString];
+static NSData *SyncHTTPGetURL(NSURL *url, NSDictionary<NSString *, NSString *> *headers, NSTimeInterval timeout, NSInteger *outStatus, NSError **outError) {
     if (!url) {
-        if (outError) *outError = [NSError errorWithDomain:@"CodaCover" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"unsupported URL"}];
+        if (outError) *outError = [NSError errorWithDomain:@"CodaCover" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"nil NSURL"}];
         return nil;
     }
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url cachePolicy:NSURLRequestReloadIgnoringLocalCacheData timeoutInterval:timeout];
@@ -283,6 +282,15 @@ static NSData *SyncHTTPGet(NSString *urlString, NSDictionary<NSString *, NSStrin
     if (outStatus) *outStatus = status;
     if (outError) *outError = resErr;
     return resData;
+}
+
+static NSData *SyncHTTPGet(NSString *urlString, NSDictionary<NSString *, NSString *> *headers, NSTimeInterval timeout, NSInteger *outStatus, NSError **outError) {
+    NSURL *url = urlString.length > 0 ? [NSURL URLWithString:urlString] : nil;
+    if (!url) {
+        if (outError) *outError = [NSError errorWithDomain:@"CodaCover" code:-1 userInfo:@{NSLocalizedDescriptionKey: @"invalid URL string"}];
+        return nil;
+    }
+    return SyncHTTPGetURL(url, headers, timeout, outStatus, outError);
 }
 
 static NSData *SyncHTTPPostForm(NSString *urlString, NSString *bodyString, NSDictionary<NSString *, NSString *> *headers, NSTimeInterval timeout) {
@@ -327,6 +335,10 @@ static NSString *CleanTitleForSearch(NSString *s) {
     NSRegularExpression *rx = [NSRegularExpression regularExpressionWithPattern:@"\\s*[\\(\\[（【][^\\)\\]）】]*[\\)\\]）】]" options:0 error:nil];
     if (rx) {
         result = [rx stringByReplacingMatchesInString:result options:0 range:NSMakeRange(0, result.length) withTemplate:@""];
+    }
+    NSRegularExpression *rx2 = [NSRegularExpression regularExpressionWithPattern:@"\\s*-\\s*(Single|EP)\\s*$" options:NSRegularExpressionCaseInsensitive error:nil];
+    if (rx2) {
+        result = [rx2 stringByReplacingMatchesInString:result options:0 range:NSMakeRange(0, result.length) withTemplate:@""];
     }
     result = [result stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     return result.length > 0 ? result : s;
@@ -399,7 +411,7 @@ static NSString *FetchM3U8ViaM8tecURL(NSString *cleanAlbumUrl) {
     if (!comp.URL) return nil;
 
     NSInteger status = 0;
-    NSData *data = SyncHTTPGet(comp.URL.absoluteString, nil, 8.0, &status, nil);
+    NSData *data = SyncHTTPGetURL(comp.URL, nil, 8.0, &status, nil);
     if (status != 200 || data.length == 0) return nil;
 
     @try {
@@ -424,7 +436,7 @@ static NSString *FetchM3U8ViaM8tecSearch(NSString *artist, NSString *album) {
 
     NSInteger status = 0;
     NSError *err = nil;
-    NSData *data = SyncHTTPGet(comp.URL.absoluteString, nil, 8.0, &status, &err);
+    NSData *data = SyncHTTPGetURL(comp.URL, nil, 8.0, &status, &err);
     if (status != 200 || data.length == 0) {
         WriteLog(@"[AMSearch] m8tec(%@ | %@) status=%ld err=%@",
                  artist, album, (long)status, err.localizedDescription ?: @"none");
@@ -546,6 +558,7 @@ static NSString *FetchAppleMusicMP4URL(NSString *songName, NSString *artistName,
     NSString *normAlbum = NormalizeForMatch(cleanAlbum);
     NSInteger lastStatus = 0;
     NSError *lastErr = nil;
+    NSString *lastUrl = @"";
     NSUInteger totalResults = 0;
 
     for (NSString *country in countries) {
@@ -557,11 +570,13 @@ static NSString *FetchAppleMusicMP4URL(NSString *songName, NSString *artistName,
             [NSURLQueryItem queryItemWithName:@"country" value:country],
             [NSURLQueryItem queryItemWithName:@"limit" value:@"20"]
         ];
-        if (!comp.URL) continue;
+        NSURL *reqURL = comp.URL;
+        lastUrl = reqURL.absoluteString ?: @"nil";
+        if (!reqURL) continue;
 
         NSInteger status = 0;
         NSError *err = nil;
-        NSData *data = SyncHTTPGet(comp.URL.absoluteString, nil, 8.0, &status, &err);
+        NSData *data = SyncHTTPGetURL(reqURL, nil, 8.0, &status, &err);
         lastStatus = status;
         if (err) lastErr = err;
         if (status != 200 || data.length == 0) continue;
@@ -601,8 +616,8 @@ static NSString *FetchAppleMusicMP4URL(NSString *songName, NSString *artistName,
     }
 
     if (candidateAlbums.count == 0) {
-        WriteLog(@"[AMSearch] itunes status=%ld err=%@, 原始结果=%lu (term=%@, album=%@)",
-                 (long)lastStatus, lastErr.localizedDescription ?: @"none", (unsigned long)totalResults, term, cleanAlbum ?: @"");
+        WriteLog(@"[AMSearch] itunes status=%ld code=%ld err=%@ url=%@ results=%lu",
+                 (long)lastStatus, (long)lastErr.code, lastErr.localizedDescription ?: @"none", lastUrl, (unsigned long)totalResults);
     }
 
     NSUInteger limit = MIN(candidateAlbums.count, (NSUInteger)6);
@@ -622,7 +637,7 @@ static NSString *FetchAppleMusicMP4URL(NSString *songName, NSString *artistName,
         }
     }
 
-    // 兜底：通过 m8tec 搜索接口直接查询（支持原歌手、合辑 Various Artists、单曲名）
+    // 兜底：通过 m8tec 搜索接口直接查询（原歌手、合辑 Various Artists、单曲名）
     NSString *searchM3u8 = nil;
     if (cleanAlbum.length > 0) {
         if (mainArtist.length > 0) {
