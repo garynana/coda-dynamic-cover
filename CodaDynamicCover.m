@@ -27,6 +27,45 @@ static NSObject *gStateLock = nil;
 static NSTimeInterval gLastCacheCleanupTime = 0;
 static BOOL gCacheCleanupRunning = NO;
 
+// v1.0.5-mod: 合成动效样式设置（官方动态封面获取逻辑不变）
+static NSString *const kCDCStyleModeKey = @"CodaDynamicCoverStyleMode";       // 0随机 1固定 2关闭合成
+static NSString *const kCDCFixedStyleKey = @"CodaDynamicCoverFixedStyle";     // 0-6
+static NSString *const kCDCEnabledMaskKey = @"CodaDynamicCoverEnabledMask";   // bitmask, 默认全开
+static const NSInteger kCDCStyleCount = 7;
+static NSArray<NSString *> *CDCStyleNames(void) {
+    return @[@"呼吸缩放", @"微倾摇摆", @"悬浮卡片", @"极光流光", @"柔光光晕", @"全景平移", @"胶片暗角"];
+}
+static NSInteger CDCStyleMode(void) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    return [d objectForKey:kCDCStyleModeKey] ? [d integerForKey:kCDCStyleModeKey] : 0;
+}
+static NSInteger CDCFixedStyle(void) {
+    NSInteger v = [[NSUserDefaults standardUserDefaults] integerForKey:kCDCFixedStyleKey];
+    return (v >= 0 && v < kCDCStyleCount) ? v : 0;
+}
+static NSInteger CDCEnabledMask(void) {
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    if (![d objectForKey:kCDCEnabledMaskKey]) return (1 << kCDCStyleCount) - 1;
+    return [d integerForKey:kCDCEnabledMaskKey] & ((1 << kCDCStyleCount) - 1);
+}
+// 返回 -1 表示不合成
+static NSInteger CDCSelectStyle(void) {
+    NSInteger mode = CDCStyleMode();
+    if (mode == 2) return -1;
+    if (mode == 1) return CDCFixedStyle();
+    NSInteger mask = CDCEnabledMask();
+    NSMutableArray<NSNumber *> *pool = [NSMutableArray array];
+    for (NSInteger i = 0; i < kCDCStyleCount; i++) {
+        if (mask & (1 << i)) [pool addObject:@(i)];
+    }
+    if (pool.count == 0) return -1;
+    return pool[arc4random_uniform((uint32_t)pool.count)].integerValue;
+}
+static NSString *CDCStyleConfigSignature(void) {
+    return [NSString stringWithFormat:@"m%ld_f%ld_k%ld",
+            (long)CDCStyleMode(), (long)CDCFixedStyle(), (long)CDCEnabledMask()];
+}
+
 #pragma mark - 日志与路径工具
 
 static NSString *LogFilePath(void) {
@@ -1054,17 +1093,13 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
     const NSInteger fps = 30;
     const NSInteger totalFrames = 180;
 
-    CodaDynamicStyle style = (CodaDynamicStyle)arc4random_uniform(7);
-    NSArray<NSString *> *styleNames = @[
-        @"呼吸缩放",
-        @"微倾摇摆",
-        @"悬浮卡片",
-        @"极光流光",
-        @"柔光光晕",
-        @"全景平移",
-        @"胶片暗角"
-    ];
-    NSString *styleName = styleNames[(NSUInteger)style];
+    NSInteger selected = CDCSelectStyle();
+    if (selected < 0) {
+        WriteLog(@"合成动效已关闭或随机池为空，跳过合成");
+        return NO;
+    }
+    CodaDynamicStyle style = (CodaDynamicStyle)selected;
+    NSString *styleName = CDCStyleNames()[(NSUInteger)style];
 
     NSString *tmpOut = [outPath stringByAppendingString:@".fx.tmp.mp4"];
     [[NSFileManager defaultManager] removeItemAtPath:tmpOut error:nil];
@@ -1345,7 +1380,7 @@ static void InjectAnimatedArtworkIntoCenter(id animatedArtwork, NSUInteger expec
 static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSString *albumName, NSString *songKey, UIImage *staticCover, NSUInteger gen) {
     NSString *cacheKey = MD5Hex(songKey);
     NSString *officialMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_3x4.mp4", cacheKey]];
-    NSString *fxMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_v4_fx_3x4.mp4", cacheKey]];
+    NSString *fxMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_v5_%@_fx_3x4.mp4", cacheKey, CDCStyleConfigSignature()]];
 
     if ([[NSFileManager defaultManager] fileExistsAtPath:officialMp4Path]) {
         WriteLog(@"命中本地视频缓存");
@@ -1509,6 +1544,163 @@ static void hooked_setNowPlayingInfo(id self, SEL _cmd, NSDictionary *info) {
     }
 }
 
+
+#pragma mark - 设置页（v1.0.5-mod）
+
+@interface CodaDynamicCoverSettingsVC : UITableViewController
+@end
+
+@implementation CodaDynamicCoverSettingsVC
+- (instancetype)init {
+    self = [super initWithStyle:UITableViewStyleInsetGrouped];
+    if (self) self.title = @"动态封面";
+    return self;
+}
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.navigationItem.largeTitleDisplayMode = UINavigationItemLargeTitleDisplayModeNever;
+}
+- (void)cdcChanged {
+    @synchronized(gStateLock) {
+        [gAnimatedArtworkCache removeAllObjects];
+    }
+    [self.tableView reloadData];
+}
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tableView { return 3; }
+- (NSInteger)tableView:(UITableView *)tableView numberOfRowsInSection:(NSInteger)section {
+    if (section == 0) return 3;
+    return kCDCStyleCount;
+}
+- (NSString *)tableView:(UITableView *)tableView titleForHeaderInSection:(NSInteger)section {
+    if (section == 0) return @"合成动效（官方动态封面取不到时）";
+    if (section == 1) return @"固定样式";
+    return @"随机池开关";
+}
+- (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
+    if (section == 0) return @"获取顺序不变：先 Apple Music，再网易云，都没有才用合成动效。关闭合成后，没有官方动态封面的歌显示静态封面。改设置后切歌生效。";
+    if (section == 2) return @"随机模式只从开着的样式里抽，全部关掉等于不合成。";
+    return nil;
+}
+- (UITableViewCell *)tableView:(UITableView *)tableView cellForRowAtIndexPath:(NSIndexPath *)indexPath {
+    UITableViewCell *cell = [tableView dequeueReusableCellWithIdentifier:@"cdc"];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:@"cdc"];
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.selectionStyle = UITableViewCellSelectionStyleDefault;
+    if (indexPath.section == 0) {
+        NSArray *titles = @[@"随机样式", @"固定一种样式", @"关闭合成动效"];
+        NSArray *details = @[@"从随机池里抽一种", @"每首歌都用下面选的那种", @"只用官方动态封面"];
+        cell.textLabel.text = titles[indexPath.row];
+        cell.detailTextLabel.text = details[indexPath.row];
+        if (CDCStyleMode() == indexPath.row) cell.accessoryType = UITableViewCellAccessoryCheckmark;
+    } else if (indexPath.section == 1) {
+        cell.textLabel.text = CDCStyleNames()[indexPath.row];
+        cell.detailTextLabel.text = nil;
+        if (CDCFixedStyle() == indexPath.row) cell.accessoryType = UITableViewCellAccessoryCheckmark;
+    } else {
+        cell.textLabel.text = CDCStyleNames()[indexPath.row];
+        cell.detailTextLabel.text = nil;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        UISwitch *sw = [[UISwitch alloc] init];
+        sw.on = (CDCEnabledMask() & (1 << indexPath.row)) != 0;
+        sw.tag = indexPath.row;
+        [sw addTarget:self action:@selector(cdcSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = sw;
+    }
+    return cell;
+}
+- (void)cdcSwitchChanged:(UISwitch *)sender {
+    NSInteger mask = CDCEnabledMask();
+    if (sender.isOn) mask |= (1 << sender.tag);
+    else mask &= ~(1 << sender.tag);
+    [[NSUserDefaults standardUserDefaults] setInteger:mask forKey:kCDCEnabledMaskKey];
+    [self cdcChanged];
+}
+- (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [tableView deselectRowAtIndexPath:indexPath animated:YES];
+    NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
+    if (indexPath.section == 0) {
+        [d setInteger:indexPath.row forKey:kCDCStyleModeKey];
+        [self cdcChanged];
+    } else if (indexPath.section == 1) {
+        [d setInteger:indexPath.row forKey:kCDCFixedStyleKey];
+        [d setInteger:1 forKey:kCDCStyleModeKey];
+        [self cdcChanged];
+    }
+}
+@end
+
+#pragma mark - 插件收纳入口注入
+
+static IMP orig_shelf_viewWillAppear = NULL;
+static IMP orig_shelf_didSelect = NULL;
+
+static void cdc_shelf_viewWillAppear(id self, SEL _cmd, BOOL animated) {
+    if (orig_shelf_viewWillAppear) {
+        ((void (*)(id, SEL, BOOL))orig_shelf_viewWillAppear)(self, _cmd, animated);
+    }
+    @try {
+        NSArray *sections = [self valueForKey:@"sections"];
+        if (![sections isKindOfClass:[NSArray class]] || sections.count == 0) return;
+        for (NSArray *rows in sections) {
+            for (id row in rows) {
+                NSString *title = [row valueForKey:@"title"];
+                if ([title isKindOfClass:[NSString class]] && [title containsString:@"动态封面"]) return;
+            }
+        }
+        Class rowClass = NSClassFromString(@"CodaShelfRow");
+        if (!rowClass) return;
+        id row = [[rowClass alloc] init];
+        [row setValue:@"动态封面  v1.0.5-mod" forKey:@"title"];
+        [row setValue:@"锁屏 / 灵动岛动态封面，点按选择合成样式" forKey:@"detail"];
+        // repoKey 行在收纳里是可点选带箭头的样式，点击由下面的 hook 拦截进设置页
+        [row setValue:@"kang12138250-byte/coda-dynamic-cover" forKey:@"repoKey"];
+        NSMutableArray *newSections = [sections mutableCopy];
+        NSMutableArray *first = [newSections[0] mutableCopy];
+        [first addObject:row];
+        newSections[0] = [first copy];
+        [self setValue:[newSections copy] forKey:@"sections"];
+        [[self valueForKey:@"tableView"] reloadData];
+    } @catch (__unused NSException *e) {}
+}
+
+static void cdc_shelf_didSelect(id self, SEL _cmd, UITableView *tableView, NSIndexPath *indexPath) {
+    @try {
+        UITableViewCell *cell = [tableView cellForRowAtIndexPath:indexPath];
+        NSString *title = cell.textLabel.text ?: @"";
+        if ([title containsString:@"动态封面"]) {
+            [tableView deselectRowAtIndexPath:indexPath animated:YES];
+            CodaDynamicCoverSettingsVC *vc = [[CodaDynamicCoverSettingsVC alloc] init];
+            UINavigationController *nav = [self valueForKey:@"navigationController"];
+            if (nav) {
+                [nav pushViewController:vc animated:YES];
+            } else {
+                [(UIViewController *)self presentViewController:
+                    [[UINavigationController alloc] initWithRootViewController:vc]
+                    animated:YES completion:nil];
+            }
+            return;
+        }
+    } @catch (__unused NSException *e) {}
+    if (orig_shelf_didSelect) {
+        ((void (*)(id, SEL, UITableView *, NSIndexPath *))orig_shelf_didSelect)(self, _cmd, tableView, indexPath);
+    }
+}
+
+static void CDCInstallShelfHook(void) {
+    static BOOL installed = NO;
+    if (installed) return;
+    Class cls = NSClassFromString(@"CodaShelfListVC");
+    if (!cls) return;
+    Method m1 = class_getInstanceMethod(cls, @selector(viewWillAppear:));
+    Method m2 = class_getInstanceMethod(cls, @selector(tableView:didSelectRowAtIndexPath:));
+    if (!m1 || !m2) return;
+    orig_shelf_viewWillAppear = method_setImplementation(m1, (IMP)cdc_shelf_viewWillAppear);
+    orig_shelf_didSelect = method_setImplementation(m2, (IMP)cdc_shelf_didSelect);
+    installed = YES;
+    WriteLog(@"插件收纳入口 hook 已安装");
+}
+
 #pragma mark - 插件入口
 
 __attribute__((constructor))
@@ -1534,6 +1726,11 @@ static void CodaDynamicCoverInit(void) {
         orig_setAllHTTPHeaderFields = method_setImplementation(m3, (IMP)hooked_setAllHTTPHeaderFields);
     }
 
-    WriteLog(@"=== 插件初始化成功 (Apple Music 独立防跳转会话 + 网易云 + 7种随机动效 + 200MB自动清理) ===");
+    WriteLog(@"=== 插件初始化成功 CodaVer|DynamicCover|1.0.5-mod (Apple Music + 网易云 + 7种合成动效可设置) ===");
+    CDCInstallShelfHook();
+    for (int i = 1; i <= 10; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 0.5 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ CDCInstallShelfHook(); });
+    }
     CleanupVideoCacheIfNeeded(YES);
 }
