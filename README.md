@@ -2,3 +2,5 @@
 
 
 Mod v1.0.5: selectable synthetic cover styles, settings in plugin shelf.
+
+Build trigger 2.
