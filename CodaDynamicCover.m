@@ -1098,11 +1098,55 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
     NSString *styleName = CDCStyleNames()[(NSUInteger)style];
     BOOL isStatic = (style == CodaDynamicStyleFullscreenStatic);
 
-    // 全屏静态：按封面原图宽度出图（上限 1080），不压到 540 保清晰度
-    NSInteger width = 540;
+    // 全屏静态出 1080x1440 保清晰度；其余合成动效保持 540x720
+    const NSInteger width = isStatic ? 1080 : 540;
+    const NSInteger height = isStatic ? 1440 : 720;
+    const NSInteger fps = 30;
+    const NSInteger cycleFrames = 180;                       // 动效一个周期 6 秒
+    const NSInteger totalFrames = isStatic ? 60 : cycleFrames * 4; // 静态 2 秒；动效 24 秒
+
+    NSString *tmpOut = [outPath stringByAppendingString:@".fx.tmp.mp4"];
+    [[NSFileManager defaultManager] removeItemAtPath:tmpOut error:nil];
+    [[NSFileManager defaultManager] removeItemAtPath:outPath error:nil];
+
+    NSError *writerErr = nil;
+    AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:[NSURL fileURLWithPath:tmpOut] fileType:AVFileTypeMPEG4 error:&writerErr];
+    if (!writer || writerErr) return NO;
+
+    NSDictionary *videoSettings = @{
+        AVVideoCodecKey: AVVideoCodecTypeH264,
+        AVVideoWidthKey: @(width),
+        AVVideoHeightKey: @(height),
+        AVVideoCompressionPropertiesKey: @{
+            AVVideoAverageBitRateKey: @(isStatic ? 8000000 : 2400000),
+            AVVideoMaxKeyFrameIntervalKey: @(30)
+        }
+    };
+    AVAssetWriterInput *writerInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:videoSettings];
+    writerInput.expectsMediaDataInRealTime = NO;
+
+    NSDictionary *pbAttrs = @{
+        @"PixelFormatType": @(kCVPixelFormatType_32BGRA),
+        @"Width": @(width),
+        @"Height": @(height),
+        @"CGImageCompatibility": @YES,
+        @"CGBitmapContextCompatibility": @YES
+    };
+    AVAssetWriterInputPixelBufferAdaptor *adaptor = [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:writerInput sourcePixelBufferAttributes:pbAttrs];
+
+    if (![writer canAddInput:writerInput]) return NO;
+    [writer addInput:writerInput];
+    if (![writer startWriting]) return NO;
+    [writer startSessionAtSourceTime:kCMTimeZero];
+
+    UIImage *fullCoverImg = nil;
+    UIImage *backdropImg = nil;
+    UIImage *cardImg = nil;
+
     if (isStatic) {
-        // 整张封面完整显示（原图分辨率、不模糊），上下用封面高斯模糊延伸补满，封面上下边缘羽化过渡
-        UIImage *blurBg = MakeBlurredBackdropImage(coverImage, CGSizeMake(width, height));
+        // 整张封面完整显示（不模糊），上下用封面高斯模糊延伸补满，封面上下边缘羽化过渡
+        // 模糊背景在 540x720 生成再放大，模糊更柔
+        UIImage *blurBg = MakeBlurredBackdropImage(coverImage, CGSizeMake(540, 720));
         UIGraphicsBeginImageContextWithOptions(CGSizeMake(width, height), YES, 1.0);
         CGContextRef cctx = UIGraphicsGetCurrentContext();
         CGContextSetInterpolationQuality(cctx, kCGInterpolationHigh);
@@ -1118,7 +1162,7 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
         CGFloat topY = ((CGFloat)height - coverH) * 0.5;
         CGRect coverRect = CGRectMake(0, topY, width, coverH);
         // 羽化蒙版：上下各 feather 像素渐变
-        CGFloat feather = MIN(90.0, coverH * 0.12);
+        CGFloat feather = MIN(180.0, coverH * 0.12);
         CGColorSpaceRef graySpace = CGColorSpaceCreateDeviceGray();
         CGContextRef maskCtx = CGBitmapContextCreate(NULL, width, (size_t)coverH, 8, 0, graySpace, kCGImageAlphaNone);
         if (maskCtx) {
