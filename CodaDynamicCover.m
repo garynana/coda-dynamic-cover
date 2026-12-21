@@ -27,13 +27,13 @@ static NSObject *gStateLock = nil;
 static NSTimeInterval gLastCacheCleanupTime = 0;
 static BOOL gCacheCleanupRunning = NO;
 
-// v1.0.5-mod: 合成动效样式设置（官方动态封面获取逻辑不变）
+// v1.0.6-mod: 合成动效样式设置 + 合成视频延长到 24 秒（官方动态封面获取逻辑不变）
 static NSString *const kCDCStyleModeKey = @"CodaDynamicCoverStyleMode";       // 0随机 1固定 2关闭合成
-static NSString *const kCDCFixedStyleKey = @"CodaDynamicCoverFixedStyle";     // 0-6
+static NSString *const kCDCFixedStyleKey = @"CodaDynamicCoverFixedStyle";     // 0-7
 static NSString *const kCDCEnabledMaskKey = @"CodaDynamicCoverEnabledMask";   // bitmask, 默认全开
-static const NSInteger kCDCStyleCount = 7;
+static const NSInteger kCDCStyleCount = 8;
 static NSArray<NSString *> *CDCStyleNames(void) {
-    return @[@"呼吸缩放", @"微倾摇摆", @"悬浮卡片", @"极光流光", @"柔光光晕", @"全景平移", @"胶片暗角"];
+    return @[@"呼吸缩放", @"微倾摇摆", @"悬浮卡片", @"极光流光", @"柔光光晕", @"全景平移", @"胶片暗角", @"全屏静态"];
 }
 static NSInteger CDCStyleMode(void) {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
@@ -45,7 +45,7 @@ static NSInteger CDCFixedStyle(void) {
 }
 static NSInteger CDCEnabledMask(void) {
     NSUserDefaults *d = [NSUserDefaults standardUserDefaults];
-    if (![d objectForKey:kCDCEnabledMaskKey]) return (1 << kCDCStyleCount) - 1;
+    if (![d objectForKey:kCDCEnabledMaskKey]) return (1 << 7) - 1; // 默认随机池不含全屏静态
     return [d integerForKey:kCDCEnabledMaskKey] & ((1 << kCDCStyleCount) - 1);
 }
 // 返回 -1 表示不合成
@@ -1060,7 +1060,8 @@ typedef NS_ENUM(NSInteger, CodaDynamicStyle) {
     CodaDynamicStyleShimmerSweep = 3,
     CodaDynamicStyleHaloPulse = 4,
     CodaDynamicStylePanoramicPan = 5,
-    CodaDynamicStyleCinemaVignette = 6
+    CodaDynamicStyleCinemaVignette = 6,
+    CodaDynamicStyleFullscreenStatic = 7
 };
 
 static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPath) {
@@ -1088,11 +1089,6 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
         return NO;
     }
 
-    const NSInteger width = 540;
-    const NSInteger height = 720;
-    const NSInteger fps = 30;
-    const NSInteger totalFrames = 180;
-
     NSInteger selected = CDCSelectStyle();
     if (selected < 0) {
         WriteLog(@"合成动效已关闭或随机池为空，跳过合成");
@@ -1100,6 +1096,19 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
     }
     CodaDynamicStyle style = (CodaDynamicStyle)selected;
     NSString *styleName = CDCStyleNames()[(NSUInteger)style];
+    BOOL isStatic = (style == CodaDynamicStyleFullscreenStatic);
+
+    // 全屏静态：按封面原图宽度出图（上限 1080），不压到 540 保清晰度
+    NSInteger width = 540;
+    if (isStatic) {
+        CGFloat coverPx = coverImage.size.width * coverImage.scale;
+        width = (NSInteger)MIN(MAX(coverPx, 540.0), 1080.0);
+        width -= width % 2;
+    }
+    const NSInteger height = width * 4 / 3;
+    const NSInteger fps = isStatic ? 10 : 30;
+    const NSInteger cycleFrames = 180; // 6 秒一个动效周期
+    const NSInteger totalFrames = isStatic ? fps * 24 : cycleFrames * 4; // 24 秒
 
     NSString *tmpOut = [outPath stringByAppendingString:@".fx.tmp.mp4"];
     [[NSFileManager defaultManager] removeItemAtPath:tmpOut error:nil];
@@ -1114,8 +1123,8 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
         AVVideoWidthKey: @(width),
         AVVideoHeightKey: @(height),
         AVVideoCompressionPropertiesKey: @{
-            AVVideoAverageBitRateKey: @(2400000),
-            AVVideoMaxKeyFrameIntervalKey: @(30)
+            AVVideoAverageBitRateKey: @(isStatic ? 12000000 : 2400000),
+            AVVideoMaxKeyFrameIntervalKey: @(fps)
         }
     };
     AVAssetWriterInput *writerInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:videoSettings];
@@ -1139,7 +1148,33 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
     UIImage *backdropImg = nil;
     UIImage *cardImg = nil;
 
-    if (style == CodaDynamicStyleBreathing ||
+    if (isStatic) {
+        // 整张封面完整显示，上下用封面上下边缘行拉伸补满（不模糊封面本体）
+        UIGraphicsBeginImageContextWithOptions(CGSizeMake(width, height), YES, 1.0);
+        CGContextRef cctx = UIGraphicsGetCurrentContext();
+        CGContextSetInterpolationQuality(cctx, kCGInterpolationHigh);
+        CGFloat coverH = (CGFloat)width * coverImage.size.height / MAX(coverImage.size.width, 1.0);
+        if (coverH > height) coverH = height;
+        CGFloat topY = ((CGFloat)height - coverH) * 0.5;
+        CGImageRef coverCG = coverImage.CGImage;
+        if (coverCG) {
+            size_t cw = CGImageGetWidth(coverCG), ch = CGImageGetHeight(coverCG);
+            CGImageRef topStrip = CGImageCreateWithImageInRect(coverCG, CGRectMake(0, 0, cw, 1));
+            CGImageRef botStrip = CGImageCreateWithImageInRect(coverCG, CGRectMake(0, ch - 1, cw, 1));
+            // UIKit 坐标系 y 向下，CGImage 绘制需翻转
+            CGContextSaveGState(cctx);
+            CGContextTranslateCTM(cctx, 0, height);
+            CGContextScaleCTM(cctx, 1.0, -1.0);
+            if (topStrip) CGContextDrawImage(cctx, CGRectMake(0, height - topY, width, topY), topStrip);
+            if (botStrip) CGContextDrawImage(cctx, CGRectMake(0, 0, width, height - topY - coverH), botStrip);
+            CGContextDrawImage(cctx, CGRectMake(0, height - topY - coverH, width, coverH), coverCG);
+            CGContextRestoreGState(cctx);
+            if (topStrip) CGImageRelease(topStrip);
+            if (botStrip) CGImageRelease(botStrip);
+        }
+        fullCoverImg = UIGraphicsGetImageFromCurrentImageContext();
+        UIGraphicsEndImageContext();
+    } else if (style == CodaDynamicStyleBreathing ||
         style == CodaDynamicStyleShimmerSweep ||
         style == CodaDynamicStylePanoramicPan ||
         style == CodaDynamicStyleCinemaVignette) {
@@ -1206,12 +1241,15 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
             size_t bytesPerRow = pGetBytesPerRow(pb);
             CGContextRef ctx = CGBitmapContextCreate(baseAddress, width, height, 8, bytesPerRow, colorSpace, bitmapInfo);
             if (ctx) {
-                double t = (double)i / (double)totalFrames;
+                double t = (double)(i % cycleFrames) / (double)cycleFrames;
                 double wave = 0.5 - 0.5 * cos(2.0 * M_PI * t);
                 CGPoint center = CGPointMake((CGFloat)width * 0.5, (CGFloat)height * 0.5);
                 CGContextSetInterpolationQuality(ctx, kCGInterpolationMedium);
 
-                if (style == CodaDynamicStyleBreathing && fullCoverImg.CGImage) {
+                if (isStatic && fullCoverImg.CGImage) {
+                    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+                    CGContextDrawImage(ctx, CGRectMake(0, 0, width, height), fullCoverImg.CGImage);
+                } else if (style == CodaDynamicStyleBreathing && fullCoverImg.CGImage) {
                     CGFloat scale = 1.0 + 0.07 * (CGFloat)wave;
                     CGFloat drawW = (CGFloat)width * scale;
                     CGFloat drawH = (CGFloat)height * scale;
@@ -1321,7 +1359,7 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
 
     if (writer.status == AVAssetWriterStatusCompleted && [[NSFileManager defaultManager] fileExistsAtPath:tmpOut]) {
         [[NSFileManager defaultManager] moveItemAtPath:tmpOut toPath:outPath error:nil];
-        WriteLog(@"静态封面随机动效 [%@] 生成成功: 540x720 (6s)", styleName);
+        WriteLog(@"静态封面合成 [%@] 生成成功: %ldx%ld", styleName, (long)width, (long)height);
         return YES;
     }
 
@@ -1380,7 +1418,7 @@ static void InjectAnimatedArtworkIntoCenter(id animatedArtwork, NSUInteger expec
 static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSString *albumName, NSString *songKey, UIImage *staticCover, NSUInteger gen) {
     NSString *cacheKey = MD5Hex(songKey);
     NSString *officialMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_3x4.mp4", cacheKey]];
-    NSString *fxMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_v5_%@_fx_3x4.mp4", cacheKey, CDCStyleConfigSignature()]];
+    NSString *fxMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_v6_%@_fx_3x4.mp4", cacheKey, CDCStyleConfigSignature()]];
 
     if ([[NSFileManager defaultManager] fileExistsAtPath:officialMp4Path]) {
         WriteLog(@"命中本地视频缓存");
@@ -1545,7 +1583,7 @@ static void hooked_setNowPlayingInfo(id self, SEL _cmd, NSDictionary *info) {
 }
 
 
-#pragma mark - 设置页（v1.0.5-mod）
+#pragma mark - 设置页（v1.0.6-mod）
 
 @interface CodaDynamicCoverSettingsVC : UITableViewController
 @end
@@ -1651,7 +1689,7 @@ static void cdc_shelf_viewWillAppear(id self, SEL _cmd, BOOL animated) {
         Class rowClass = NSClassFromString(@"CodaShelfRow");
         if (!rowClass) return;
         id row = [[rowClass alloc] init];
-        [row setValue:@"动态封面  v1.0.5-mod" forKey:@"title"];
+        [row setValue:@"动态封面  v1.0.6-mod" forKey:@"title"];
         [row setValue:@"锁屏 / 灵动岛动态封面，点按选择合成样式" forKey:@"detail"];
         // repoKey 行在收纳里是可点选带箭头的样式，点击由下面的 hook 拦截进设置页
         [row setValue:@"kang12138250-byte/coda-dynamic-cover" forKey:@"repoKey"];
@@ -1726,7 +1764,7 @@ static void CodaDynamicCoverInit(void) {
         orig_setAllHTTPHeaderFields = method_setImplementation(m3, (IMP)hooked_setAllHTTPHeaderFields);
     }
 
-    WriteLog(@"=== 插件初始化成功 CodaVer|DynamicCover|1.0.5-mod (Apple Music + 网易云 + 7种合成动效可设置) ===");
+    WriteLog(@"=== 插件初始化成功 CodaVer|DynamicCover|1.0.6-mod (Apple Music + 网易云 + 7种合成动效可设置) ===");
     CDCInstallShelfHook();
     for (int i = 1; i <= 10; i++) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 0.5 * NSEC_PER_SEC)),
