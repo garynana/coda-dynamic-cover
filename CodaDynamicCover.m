@@ -1101,77 +1101,56 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
     // 全屏静态：按封面原图宽度出图（上限 1080），不压到 540 保清晰度
     NSInteger width = 540;
     if (isStatic) {
-        CGFloat coverPx = coverImage.size.width * coverImage.scale;
-        width = (NSInteger)MIN(MAX(coverPx, 540.0), 1080.0);
-        width -= width % 2;
-    }
-    const NSInteger height = width * 4 / 3;
-    const NSInteger fps = isStatic ? 10 : 30;
-    const NSInteger cycleFrames = 180; // 6 秒一个动效周期
-    const NSInteger totalFrames = isStatic ? fps * 24 : cycleFrames * 4; // 24 秒
-
-    NSString *tmpOut = [outPath stringByAppendingString:@".fx.tmp.mp4"];
-    [[NSFileManager defaultManager] removeItemAtPath:tmpOut error:nil];
-    [[NSFileManager defaultManager] removeItemAtPath:outPath error:nil];
-
-    NSError *writerErr = nil;
-    AVAssetWriter *writer = [AVAssetWriter assetWriterWithURL:[NSURL fileURLWithPath:tmpOut] fileType:AVFileTypeMPEG4 error:&writerErr];
-    if (!writer || writerErr) return NO;
-
-    NSDictionary *videoSettings = @{
-        AVVideoCodecKey: AVVideoCodecTypeH264,
-        AVVideoWidthKey: @(width),
-        AVVideoHeightKey: @(height),
-        AVVideoCompressionPropertiesKey: @{
-            AVVideoAverageBitRateKey: @(isStatic ? 12000000 : 2400000),
-            AVVideoMaxKeyFrameIntervalKey: @(fps)
-        }
-    };
-    AVAssetWriterInput *writerInput = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:videoSettings];
-    writerInput.expectsMediaDataInRealTime = NO;
-
-    NSDictionary *pbAttrs = @{
-        @"PixelFormatType": @(kCVPixelFormatType_32BGRA),
-        @"Width": @(width),
-        @"Height": @(height),
-        @"CGImageCompatibility": @YES,
-        @"CGBitmapContextCompatibility": @YES
-    };
-    AVAssetWriterInputPixelBufferAdaptor *adaptor = [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:writerInput sourcePixelBufferAttributes:pbAttrs];
-
-    if (![writer canAddInput:writerInput]) return NO;
-    [writer addInput:writerInput];
-    if (![writer startWriting]) return NO;
-    [writer startSessionAtSourceTime:kCMTimeZero];
-
-    UIImage *fullCoverImg = nil;
-    UIImage *backdropImg = nil;
-    UIImage *cardImg = nil;
-
-    if (isStatic) {
-        // 整张封面完整显示，上下用封面上下边缘行拉伸补满（不模糊封面本体）
+        // 整张封面完整显示（原图分辨率、不模糊），上下用封面高斯模糊延伸补满，封面上下边缘羽化过渡
+        UIImage *blurBg = MakeBlurredBackdropImage(coverImage, CGSizeMake(width, height));
         UIGraphicsBeginImageContextWithOptions(CGSizeMake(width, height), YES, 1.0);
         CGContextRef cctx = UIGraphicsGetCurrentContext();
         CGContextSetInterpolationQuality(cctx, kCGInterpolationHigh);
-        CGFloat coverH = (CGFloat)width * coverImage.size.height / MAX(coverImage.size.width, 1.0);
-        if (coverH > height) coverH = height;
-        CGFloat topY = ((CGFloat)height - coverH) * 0.5;
-        CGImageRef coverCG = coverImage.CGImage;
-        if (coverCG) {
-            size_t cw = CGImageGetWidth(coverCG), ch = CGImageGetHeight(coverCG);
-            CGImageRef topStrip = CGImageCreateWithImageInRect(coverCG, CGRectMake(0, 0, cw, 1));
-            CGImageRef botStrip = CGImageCreateWithImageInRect(coverCG, CGRectMake(0, ch - 1, cw, 1));
-            // UIKit 坐标系 y 向下，CGImage 绘制需翻转
+        if (blurBg.CGImage) {
             CGContextSaveGState(cctx);
             CGContextTranslateCTM(cctx, 0, height);
             CGContextScaleCTM(cctx, 1.0, -1.0);
-            if (topStrip) CGContextDrawImage(cctx, CGRectMake(0, height - topY, width, topY), topStrip);
-            if (botStrip) CGContextDrawImage(cctx, CGRectMake(0, 0, width, height - topY - coverH), botStrip);
-            CGContextDrawImage(cctx, CGRectMake(0, height - topY - coverH, width, coverH), coverCG);
+            CGContextDrawImage(cctx, CGRectMake(0, 0, width, height), blurBg.CGImage);
             CGContextRestoreGState(cctx);
-            if (topStrip) CGImageRelease(topStrip);
-            if (botStrip) CGImageRelease(botStrip);
         }
+        CGFloat coverH = (CGFloat)width * coverImage.size.height / MAX(coverImage.size.width, 1.0);
+        if (coverH > height) coverH = height;
+        CGFloat topY = ((CGFloat)height - coverH) * 0.5;
+        CGRect coverRect = CGRectMake(0, topY, width, coverH);
+        // 羽化蒙版：上下各 feather 像素渐变
+        CGFloat feather = MIN(90.0, coverH * 0.12);
+        CGColorSpaceRef graySpace = CGColorSpaceCreateDeviceGray();
+        CGContextRef maskCtx = CGBitmapContextCreate(NULL, width, (size_t)coverH, 8, 0, graySpace, kCGImageAlphaNone);
+        if (maskCtx) {
+            CGFloat locs[] = {0.0, feather / coverH, 1.0 - feather / coverH, 1.0};
+            CGFloat comps[] = {0.0, 1.0, 1.0, 0.0};
+            CGFunctionRef fn = NULL;
+            CGShadingRef shading = NULL;
+            // 用逐行填充实现渐变，避免 CGFunction 回调
+            for (NSInteger y = 0; y < (NSInteger)coverH; y++) {
+                CGFloat a = 1.0;
+                if (y < feather) a = (CGFloat)y / feather;
+                else if (y > coverH - feather) a = (CGFloat)(coverH - y) / feather;
+                a = a * a * (3.0 - 2.0 * a); // smoothstep
+                CGContextSetGrayFillColor(maskCtx, a, 1.0);
+                CGContextFillRect(maskCtx, CGRectMake(0, y, width, 1));
+            }
+            (void)locs; (void)comps; (void)fn; (void)shading;
+            CGImageRef maskImg = CGBitmapContextCreateImage(maskCtx);
+            if (maskImg) {
+                CGContextSaveGState(cctx);
+                CGContextClipToMask(cctx, coverRect, maskImg);
+                [coverImage drawInRect:coverRect];
+                CGContextRestoreGState(cctx);
+                CGImageRelease(maskImg);
+            } else {
+                [coverImage drawInRect:coverRect];
+            }
+            CGContextRelease(maskCtx);
+        } else {
+            [coverImage drawInRect:coverRect];
+        }
+        CGColorSpaceRelease(graySpace);
         fullCoverImg = UIGraphicsGetImageFromCurrentImageContext();
         UIGraphicsEndImageContext();
     } else if (style == CodaDynamicStyleBreathing ||
