@@ -27,7 +27,7 @@ static NSObject *gStateLock = nil;
 static NSTimeInterval gLastCacheCleanupTime = 0;
 static BOOL gCacheCleanupRunning = NO;
 
-// v1.0.6-mod: 合成动效样式设置 + 合成视频延长到 24 秒（官方动态封面获取逻辑不变）
+// v1.0.7-mod: 合成动效样式设置 + 合成视频延长到 24 秒（官方动态封面获取逻辑不变）
 static NSString *const kCDCStyleModeKey = @"CodaDynamicCoverStyleMode";       // 0随机 1固定 2关闭合成
 static NSString *const kCDCFixedStyleKey = @"CodaDynamicCoverFixedStyle";     // 0-7
 static NSString *const kCDCEnabledMaskKey = @"CodaDynamicCoverEnabledMask";   // bitmask, 默认全开
@@ -1144,59 +1144,8 @@ static BOOL GenerateRandomDynamicVideoSync(UIImage *coverImage, NSString *outPat
     UIImage *cardImg = nil;
 
     if (isStatic) {
-        // 整张封面完整显示（不模糊），上下用封面高斯模糊延伸补满，封面上下边缘羽化过渡
-        // 模糊背景在 540x720 生成再放大，模糊更柔
-        UIImage *blurBg = MakeBlurredBackdropImage(coverImage, CGSizeMake(540, 720));
-        UIGraphicsBeginImageContextWithOptions(CGSizeMake(width, height), YES, 1.0);
-        CGContextRef cctx = UIGraphicsGetCurrentContext();
-        CGContextSetInterpolationQuality(cctx, kCGInterpolationHigh);
-        if (blurBg.CGImage) {
-            CGContextSaveGState(cctx);
-            CGContextTranslateCTM(cctx, 0, height);
-            CGContextScaleCTM(cctx, 1.0, -1.0);
-            CGContextDrawImage(cctx, CGRectMake(0, 0, width, height), blurBg.CGImage);
-            CGContextRestoreGState(cctx);
-        }
-        CGFloat coverH = (CGFloat)width * coverImage.size.height / MAX(coverImage.size.width, 1.0);
-        if (coverH > height) coverH = height;
-        CGFloat topY = ((CGFloat)height - coverH) * 0.5;
-        CGRect coverRect = CGRectMake(0, topY, width, coverH);
-        // 羽化蒙版：上下各 feather 像素渐变
-        CGFloat feather = MIN(180.0, coverH * 0.12);
-        CGColorSpaceRef graySpace = CGColorSpaceCreateDeviceGray();
-        CGContextRef maskCtx = CGBitmapContextCreate(NULL, width, (size_t)coverH, 8, 0, graySpace, kCGImageAlphaNone);
-        if (maskCtx) {
-            CGFloat locs[] = {0.0, feather / coverH, 1.0 - feather / coverH, 1.0};
-            CGFloat comps[] = {0.0, 1.0, 1.0, 0.0};
-            CGFunctionRef fn = NULL;
-            CGShadingRef shading = NULL;
-            // 用逐行填充实现渐变，避免 CGFunction 回调
-            for (NSInteger y = 0; y < (NSInteger)coverH; y++) {
-                CGFloat a = 1.0;
-                if (y < feather) a = (CGFloat)y / feather;
-                else if (y > coverH - feather) a = (CGFloat)(coverH - y) / feather;
-                a = a * a * (3.0 - 2.0 * a); // smoothstep
-                CGContextSetGrayFillColor(maskCtx, a, 1.0);
-                CGContextFillRect(maskCtx, CGRectMake(0, y, width, 1));
-            }
-            (void)locs; (void)comps; (void)fn; (void)shading;
-            CGImageRef maskImg = CGBitmapContextCreateImage(maskCtx);
-            if (maskImg) {
-                CGContextSaveGState(cctx);
-                CGContextClipToMask(cctx, coverRect, maskImg);
-                [coverImage drawInRect:coverRect];
-                CGContextRestoreGState(cctx);
-                CGImageRelease(maskImg);
-            } else {
-                [coverImage drawInRect:coverRect];
-            }
-            CGContextRelease(maskCtx);
-        } else {
-            [coverImage drawInRect:coverRect];
-        }
-        CGColorSpaceRelease(graySpace);
-        fullCoverImg = UIGraphicsGetImageFromCurrentImageContext();
-        UIGraphicsEndImageContext();
+        // 全屏静态：封面裁切填满 3:4（左右各裁一部分），1080x1440 高码率，无动效无模糊
+        fullCoverImg = MakeAspectFillImage(coverImage, CGSizeMake(width, height));
     } else if (style == CodaDynamicStyleBreathing ||
         style == CodaDynamicStyleShimmerSweep ||
         style == CodaDynamicStylePanoramicPan ||
@@ -1441,7 +1390,7 @@ static void InjectAnimatedArtworkIntoCenter(id animatedArtwork, NSUInteger expec
 static void ProcessCoverForSong(NSString *songName, NSString *artistName, NSString *albumName, NSString *songKey, UIImage *staticCover, NSUInteger gen) {
     NSString *cacheKey = MD5Hex(songKey);
     NSString *officialMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_3x4.mp4", cacheKey]];
-    NSString *fxMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_v6_%@_fx_3x4.mp4", cacheKey, CDCStyleConfigSignature()]];
+    NSString *fxMp4Path = [CacheDirectoryPath() stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_v7_%@_fx_3x4.mp4", cacheKey, CDCStyleConfigSignature()]];
 
     if ([[NSFileManager defaultManager] fileExistsAtPath:officialMp4Path]) {
         WriteLog(@"命中本地视频缓存");
@@ -1606,7 +1555,7 @@ static void hooked_setNowPlayingInfo(id self, SEL _cmd, NSDictionary *info) {
 }
 
 
-#pragma mark - 设置页（v1.0.6-mod）
+#pragma mark - 设置页（v1.0.7-mod）
 
 @interface CodaDynamicCoverSettingsVC : UITableViewController
 @end
@@ -1712,7 +1661,7 @@ static void cdc_shelf_viewWillAppear(id self, SEL _cmd, BOOL animated) {
         Class rowClass = NSClassFromString(@"CodaShelfRow");
         if (!rowClass) return;
         id row = [[rowClass alloc] init];
-        [row setValue:@"动态封面  v1.0.6-mod" forKey:@"title"];
+        [row setValue:@"动态封面  v1.0.7-mod" forKey:@"title"];
         [row setValue:@"锁屏 / 灵动岛动态封面，点按选择合成样式" forKey:@"detail"];
         // repoKey 行在收纳里是可点选带箭头的样式，点击由下面的 hook 拦截进设置页
         [row setValue:@"kang12138250-byte/coda-dynamic-cover" forKey:@"repoKey"];
@@ -1787,7 +1736,7 @@ static void CodaDynamicCoverInit(void) {
         orig_setAllHTTPHeaderFields = method_setImplementation(m3, (IMP)hooked_setAllHTTPHeaderFields);
     }
 
-    WriteLog(@"=== 插件初始化成功 CodaVer|DynamicCover|1.0.6-mod (Apple Music + 网易云 + 7种合成动效可设置) ===");
+    WriteLog(@"=== 插件初始化成功 CodaVer|DynamicCover|1.0.7-mod (Apple Music + 网易云 + 7种合成动效可设置) ===");
     CDCInstallShelfHook();
     for (int i = 1; i <= 10; i++) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(i * 0.5 * NSEC_PER_SEC)),
